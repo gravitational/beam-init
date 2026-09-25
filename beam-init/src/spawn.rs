@@ -14,6 +14,7 @@ use libc::{
 use crate::api_impl::Credentials;
 use crate::services::ServiceConfig;
 use crate::signal_stream::OldSigmask;
+use beam_init::MonitorEvent;
 use beam_init::system::fork::unsafe_fork;
 use beam_init::system::ipc_barrier::{IpcBarrierNotify, IpcBarrierWaiter};
 use beam_init::system::pty::PtyClient;
@@ -105,7 +106,7 @@ pub(crate) fn spawn_service(
     config: &ServiceConfig,
     log_writer: OwnedFd,
     pty: Option<PtyClient<'_>>,
-) -> io::Result<(pid_t, Option<MonitorCommandSender>)> {
+) -> io::Result<(pid_t, Option<(MonitorCommandSender, PipeReader)>)> {
     let cmd = CString::new(config.cmd.clone())?;
 
     let args = config
@@ -141,6 +142,7 @@ pub(crate) fn spawn_service(
                  err_tx: PipeWriter,
                  mut pid_tx: PipeWriter,
                  mut cmd_rx: PipeReader,
+                 mut event_tx: PipeWriter,
                  mut cmd_sync_tx: PipeWriter| {
         // Make sure we don't block when writing an error, even if the
         // log pipe is full. Otherwise the main process and the monitor
@@ -280,7 +282,7 @@ pub(crate) fn spawn_service(
                         if pid != service_pid {
                             // Nothing to do. Not the main process of the service.
                         } else if status.stopped_signal().is_some() {
-                            // FIXME notify beamctl
+                            let _ = event_tx.write_all(&[MonitorEvent::Stopped.ser()]);
                         } else if let Some(code) = status.code() {
                             _exit(code);
                         } else if let Some(signal) = status.signal() {
@@ -325,6 +327,7 @@ pub(crate) fn spawn_service(
     let (mut pid_rx, pid_tx) = io::pipe()?;
     let (cmd_rx, cmd_tx) = io::pipe()?;
     let (cmd_sync_rx, cmd_sync_tx) = io::pipe()?;
+    let (event_rx, event_tx) = io::pipe()?;
     // SAFETY: We only run async-signal-safe functions inside the child process.
     unsafe {
         unsafe_fork!([
@@ -332,6 +335,7 @@ pub(crate) fn spawn_service(
             err_rx => err_tx,
             pid_rx => pid_tx,
             cmd_tx => cmd_rx,
+            event_rx => event_tx,
             cmd_sync_rx => cmd_sync_tx,
         ] child)?
     };
@@ -343,7 +347,7 @@ pub(crate) fn spawn_service(
             pid_rx.read_exact(&mut child_pid)?;
             Ok((
                 pid_t::from_ne_bytes(child_pid),
-                has_pty.then(|| MonitorCommandSender(cmd_tx, cmd_sync_rx)),
+                has_pty.then(|| (MonitorCommandSender(cmd_tx, cmd_sync_rx), event_rx)),
             ))
         }
         Ok(()) => Err(io::Error::from_raw_os_error(i32::from_ne_bytes(err))),
