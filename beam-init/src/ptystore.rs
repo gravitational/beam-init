@@ -3,6 +3,7 @@ use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
 
 use tokio::io::{AsyncReadExt, Interest};
+use tokio::net::unix::pipe::Receiver;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -85,9 +86,17 @@ async fn handle_connection(mut stream: UnixStream, tx_event: mpsc::Sender<Event>
         .await
         .expect("main task crashed");
 
-    let Ok(pty) = res_rx.await else {
+    let Ok((pty, event_pipe)) = res_rx.await else {
         // An error happened, already reported by the main task
         return;
+    };
+
+    let mut event_pipe = match Receiver::from_owned_fd(event_pipe) {
+        Ok(event_pipe) => event_pipe,
+        Err(err) => {
+            eprintln!("Failed to make event pipe non-blocking: {err}");
+            return;
+        }
     };
 
     let res = stream
@@ -97,5 +106,10 @@ async fn handle_connection(mut stream: UnixStream, tx_event: mpsc::Sender<Event>
         .await;
     if let Err(err) = res {
         eprintln!("Failed to send fd to client: {err}");
+        return;
+    }
+
+    if let Err(err) = tokio::io::copy(&mut event_pipe, &mut stream).await {
+        eprintln!("Failed to send events to client: {err}");
     }
 }

@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 use std::collections::BTreeMap;
+use std::os::fd::OwnedFd;
 use std::os::unix::process::ExitStatusExt;
 use std::sync::{Arc, LazyLock};
 use std::{env, process};
@@ -46,7 +47,7 @@ enum Event {
     },
     GetPty {
         name: String,
-        tx: oneshot::Sender<Arc<Pty>>,
+        tx: oneshot::Sender<(Arc<Pty>, OwnedFd)>,
         credentials: Credentials,
     },
     Signal(signalfd_siginfo),

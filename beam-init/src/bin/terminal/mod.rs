@@ -1,7 +1,9 @@
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
 
+use beam_init::MonitorEvent;
 use beam_init::system::set_nonblocking;
 use beam_init::system::signal_set::SignalSet;
 use beam_init::system::signalfd::SignalFd;
@@ -10,7 +12,7 @@ use beam_init_client::blocking::Client;
 mod user_term;
 use user_term::UserTerm;
 
-pub(super) fn manage(name: &str, pty: OwnedFd) -> io::Result<()> {
+pub(super) fn manage(name: &str, pty: OwnedFd, mut event_pipe_rx: UnixStream) -> io::Result<()> {
     let mut app = File::from(pty);
     let mut tty = UserTerm::open()?;
 
@@ -33,9 +35,11 @@ pub(super) fn manage(name: &str, pty: OwnedFd) -> io::Result<()> {
     const CAN_READ_FROM_PTY: mio::Token = mio::Token(0);
     const CAN_READ_FROM_CONTROLLER: mio::Token = mio::Token(1);
     const SIGNAL_ARRIVED: mio::Token = mio::Token(2);
+    const EVENT_ARRIVED: mio::Token = mio::Token(3);
 
     set_nonblocking(&tty)?;
     set_nonblocking(&app)?;
+    set_nonblocking(&event_pipe_rx)?;
 
     reg.register(
         &mut mio::unix::SourceFd(&tty.as_raw_fd()),
@@ -50,6 +54,11 @@ pub(super) fn manage(name: &str, pty: OwnedFd) -> io::Result<()> {
     reg.register(
         &mut mio::unix::SourceFd(&signals.as_raw_fd()),
         SIGNAL_ARRIVED,
+        mio::Interest::READABLE,
+    )?;
+    reg.register(
+        &mut mio::unix::SourceFd(&event_pipe_rx.as_raw_fd()),
+        EVENT_ARRIVED,
         mio::Interest::READABLE,
     )?;
 
@@ -73,6 +82,20 @@ pub(super) fn manage(name: &str, pty: OwnedFd) -> io::Result<()> {
                             continue;
                         }
                         _ => unreachable!("An unexpected signal was caught"),
+                    }
+                }
+                EVENT_ARRIVED => {
+                    let mut data = [0];
+                    match event_pipe_rx.read(&mut data)? {
+                        0 => continue,
+                        1 => {}
+                        _ => unreachable!(),
+                    }
+                    match MonitorEvent::de(data[0]) {
+                        MonitorEvent::Stopped => {
+                            // Detach
+                            break 'outer;
+                        }
                     }
                 }
                 _ => continue,

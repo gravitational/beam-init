@@ -1,14 +1,16 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::ffi::{OsString, c_int};
+use std::io::{self, PipeReader};
+use std::mem;
 use std::num::NonZeroUsize;
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::process::ExitStatus;
 use std::sync::Arc;
 use std::time::Duration;
-use std::{io, mem};
 
 use axum::response::{IntoResponse, Response};
 use futures_core::Stream;
@@ -184,12 +186,12 @@ pub(crate) enum ServiceStatus {
 #[derive(Debug)]
 pub(crate) struct ServiceProcess {
     pub(crate) main_pid: pid_t,
-    cmd_tx: Option<MonitorCommandSender>,
+    cmd_and_event: Option<(MonitorCommandSender, PipeReader)>,
 }
 
 impl ServiceProcess {
     fn send_signal(&mut self, signal: c_int) {
-        if let Some(cmd_tx) = &mut self.cmd_tx {
+        if let Some((cmd_tx, _event_rx)) = &mut self.cmd_and_event {
             cmd_tx
                 .signal(signal)
                 .expect("failed to send command on monitor cmd pipe");
@@ -212,6 +214,7 @@ pub enum ServiceError {
     ServicePrunedWhileWaiting,
     ObservationLagged { skipped: u64 },
     ShuttingDown,
+    TooManyOpenFiles,
 }
 
 // FIXME serialize as json and deserialize and format error message inside the beamctl process?
@@ -265,6 +268,9 @@ impl IntoResponse for ServiceError {
                 "beam-init is shutting down",
             )
                 .into_response(),
+            ServiceError::TooManyOpenFiles => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "Too many open files").into_response()
+            }
         }
     }
 }
@@ -552,11 +558,11 @@ impl ServiceManager {
         }
 
         match spawn_service(old_sigmask, &service.config, log_writer, pty_client) {
-            Ok((child_pid, cmd_tx)) => {
+            Ok((child_pid, cmd_and_event)) => {
                 service.set_status(ServiceStatus::Running {
                     process: ServiceProcess {
                         main_pid: child_pid,
-                        cmd_tx,
+                        cmd_and_event,
                     },
                     pty: pty.map(Arc::new),
                 });
@@ -787,12 +793,28 @@ impl ServiceManager {
         &self,
         credentials: Credentials,
         name: String,
-    ) -> Result<Arc<Pty>, ServiceError> {
+    ) -> Result<(Arc<Pty>, OwnedFd), ServiceError> {
         let service = self.get_service(credentials, &name)?;
         match &service.state.status {
-            ServiceStatus::Running { pty, .. } | ServiceStatus::Frozen { pty, .. } => {
+            ServiceStatus::Running { process, pty, .. }
+            | ServiceStatus::Frozen { process, pty, .. } => {
                 if let Some(pty) = pty {
-                    Ok(Arc::clone(pty))
+                    let pty = Arc::clone(pty);
+                    match process
+                        .cmd_and_event
+                        .as_ref()
+                        .expect("event pipe should exist when pty exists")
+                        .1
+                        .try_clone()
+                    {
+                        Ok(event_pipe) => Ok((pty, OwnedFd::from(event_pipe))),
+                        Err(err) if err.raw_os_error() == Some(libc::EMFILE) => {
+                            Err(ServiceError::TooManyOpenFiles)
+                        }
+                        Err(err) => {
+                            panic!("Failed to dup event pipe fd: {err}")
+                        }
+                    }
                 } else {
                     Err(ServiceError::NoPty { name })
                 }
@@ -817,7 +839,7 @@ impl ServiceManager {
         match &mut service.state.status {
             ServiceStatus::Running { process, pty: _ }
             | ServiceStatus::Frozen { process, pty: _ } => {
-                if let Some(cmd_tx) = &mut process.cmd_tx {
+                if let Some((cmd_tx, _event_rx)) = &mut process.cmd_and_event {
                     cmd_tx
                         .foreground()
                         .expect("failed to send command on monitor cmd pipe");
@@ -847,7 +869,7 @@ impl ServiceManager {
         match &mut service.state.status {
             ServiceStatus::Running { process, pty: _ }
             | ServiceStatus::Frozen { process, pty: _ } => {
-                if let Some(cmd_tx) = &mut process.cmd_tx {
+                if let Some((cmd_tx, _event_rx)) = &mut process.cmd_and_event {
                     cmd_tx
                         .background()
                         .expect("failed to send command on monitor cmd pipe");

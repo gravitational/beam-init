@@ -469,7 +469,7 @@ fn main() {
 
 /// Attach to the given service
 fn attach(client: Client, name: String) {
-    let Some(pty) = get_pty_from_store(&name) else {
+    let Some((pty, event_pipe_rx)) = get_pty_from_store(&name) else {
         let service = client
             .show_service(&name)
             .unwrap_or_else(show_error_and_exit);
@@ -490,7 +490,7 @@ fn attach(client: Client, name: String) {
     // it interferes with signal handling
     drop(client);
 
-    if let Err(err) = terminal::manage(&name, pty) {
+    if let Err(err) = terminal::manage(&name, pty, event_pipe_rx) {
         println!("pty error for service {name} ({})", err);
         process::exit(1);
     } else {
@@ -508,12 +508,12 @@ fn attach(client: Client, name: String) {
 }
 
 /// Retrieve a file descriptor over the dedicated socket
-fn get_pty_from_store(name: &str) -> Option<OwnedFd> {
+fn get_pty_from_store(name: &str) -> Option<(OwnedFd, UnixStream)> {
     let mut socket = UnixStream::connect(beam_init_api::PTY_SOCKET_PATH).unwrap();
     socket.write_all(&[name.len().try_into().unwrap()]).unwrap();
     socket.write_all(name.as_bytes()).unwrap();
-    let (_len, fd) = socket_recv_fd(&socket, &mut [0]).unwrap();
-    fd
+    let (_len, pty_fd) = socket_recv_fd(&socket, &mut [0]).unwrap();
+    pty_fd.zip(Some(socket))
 }
 
 /// Checks whether all the values indexed by selector have the indicated values
