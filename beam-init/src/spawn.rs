@@ -168,7 +168,7 @@ pub(crate) fn spawn_service(
             let mut signals = expect_no_panic(SignalFd::new(&sigset), "failed to create signalfd");
 
             // SAFETY: args is a NULL terminated list of C strings.
-            let (service_pid, pgid_sync_rx) = unsafe {
+            let (service_pid, pgid_sync_rx, tcsetpgrp_sync_tx) = unsafe {
                 fork_and_exec_with_creds_and_err_pipe(
                     ExecOptions {
                         cmd: &cmd,
@@ -179,6 +179,7 @@ pub(crate) fn spawn_service(
                         old_sigset: Some(old_sigset),
                     },
                     err_tx,
+                    true,
                 )
             };
 
@@ -190,6 +191,14 @@ pub(crate) fn spawn_service(
             );
 
             expect_no_panic(pgid_sync_rx.wait(), "failed to read from pgid sync pipe");
+            //^-----------
+
+            expect_no_panic(
+                cerr(unsafe { tcsetpgrp(pty_fd.as_raw_fd(), service_pid) }),
+                "failed to `tcsetpgrp`",
+            );
+
+            drop(tcsetpgrp_sync_tx);
 
             // If we don't block SIGTTOU, tcsetpgrp while the service is in the foreground will
             // give ENOTTY.
@@ -281,7 +290,7 @@ pub(crate) fn spawn_service(
             // to be a tty.
 
             // SAFETY: args is a NULL terminated list of C strings.
-            let (service_pid, _pgid_sync_rx) = unsafe {
+            let (service_pid, _pgid_sync_rx, _tcsetpgrp_sync_tx) = unsafe {
                 fork_and_exec_with_creds_and_err_pipe(
                     ExecOptions {
                         cmd: &cmd,
@@ -292,6 +301,7 @@ pub(crate) fn spawn_service(
                         old_sigset: None,
                     },
                     err_tx,
+                    false,
                 )
             };
 
@@ -381,109 +391,126 @@ struct ExecOptions<'a> {
 unsafe fn fork_and_exec_with_creds_and_err_pipe(
     options: ExecOptions<'_>,
     mut err_tx: PipeWriter,
-) -> (pid_t, IpcBarrierWaiter) {
-    fn force_fnonce<T, U>(f: impl FnOnce(T) -> U) -> impl FnOnce(T) -> U {
+    tcsetpgrp_sync: bool,
+) -> (pid_t, IpcBarrierWaiter, Option<IpcBarrierNotify>) {
+    fn force_fnonce<T, U, V>(f: impl FnOnce(T, U) -> V) -> impl FnOnce(T, U) -> V {
         f
     }
 
-    let child = force_fnonce(move |pgid_sync_tx: IpcBarrierNotify| {
-        if let Some(old_sigset) = options.old_sigset {
-            expect_no_panic(old_sigset.set_mask(), "failed to unblock SIGCHLD");
-        }
+    let child = force_fnonce(
+        move |pgid_sync_tx: IpcBarrierNotify, tcsetpgrp_sync_rx: Option<IpcBarrierWaiter>| {
+            if let Some(old_sigset) = options.old_sigset {
+                expect_no_panic(old_sigset.set_mask(), "failed to unblock SIGCHLD");
+            }
 
-        // Set RLIMIT_NOFILE soft limit to 1024 for compatibility with apps that
-        // use the legacy select libc call, while still allowing them to increase
-        // the soft limit themself when they need to by keeping the hard limit
-        // relatively high. This matches the behavior of systemd.
-        let mut limit = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        expect_no_panic(
-            getrlimit(libc::RLIMIT_NOFILE, &mut limit),
-            "failed to getrlimit",
-        );
-        limit.rlim_cur = cmp::min(limit.rlim_max, 1024);
-        expect_no_panic(
-            setrlimit(libc::RLIMIT_NOFILE, &limit),
-            "failed to setrlimit",
-        );
-
-        // Create a new process group led by this process.
-        // Uses the current PID as the PGID of the new process group.
-        expect_no_panic(setpgid(0, 0), "failed to `setpgid`");
-
-        drop(pgid_sync_tx);
-
-        if let Some(stdioe) = options.stdioe {
-            // Set the pseudoterminal as stdin, stdout and stderr
+            // Set RLIMIT_NOFILE soft limit to 1024 for compatibility with apps that
+            // use the legacy select libc call, while still allowing them to increase
+            // the soft limit themself when they need to by keeping the hard limit
+            // relatively high. This matches the behavior of systemd.
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
             expect_no_panic(
-                [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO]
-                    .into_iter()
-                    .try_for_each(|fd| {
-                        // SAFETY: dup2 is memory safe to call. This technically violates
-                        // IO-safety, but nothing accessed after this point depends on
-                        // stdout/stderr pointing to a particular fd.
-                        cerr(unsafe { libc::dup2(stdioe.as_raw_fd(), fd) })?;
-                        Ok(())
-                    }),
-                "failed to attach pty",
+                getrlimit(libc::RLIMIT_NOFILE, &mut limit),
+                "failed to getrlimit",
             );
-        }
+            limit.rlim_cur = cmp::min(limit.rlim_max, 1024);
+            expect_no_panic(
+                setrlimit(libc::RLIMIT_NOFILE, &limit),
+                "failed to setrlimit",
+            );
 
-        expect_no_panic(
-            close_range(3, c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC.cast_signed()),
-            "failed to `close_range",
-        );
+            // Create a new process group led by this process.
+            // Uses the current PID as the PGID of the new process group.
+            expect_no_panic(setpgid(0, 0), "failed to `setpgid`");
 
-        // Set the group and user ID (derived from socket) as well as an empty
-        // supplementary group list.
-        expect_no_panic(
-            options.credentials.set_creds(),
-            "failed to set process credentials",
-        );
+            drop(pgid_sync_tx);
+            if let Some(tcsetpgrp_sync_rx) = tcsetpgrp_sync_rx {
+                expect_no_panic(
+                    tcsetpgrp_sync_rx.wait(), // <-----
+                    "failed to wait for tcsetpgrp barrier",
+                );
+            }
 
-        // WARNING: touching stdioe and thus expect_no_panic is no longer allowed after this point
-        // to prevent potential deadlocks.
-        expect_no_panic(
-            set_blocking(&std::io::stderr()),
-            "failed to set log pipe as blocking",
-        );
+            if let Some(stdioe) = options.stdioe {
+                // Set the pseudoterminal as stdin, stdout and stderr
+                expect_no_panic(
+                    [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO]
+                        .into_iter()
+                        .try_for_each(|fd| {
+                            // SAFETY: dup2 is memory safe to call. This technically violates
+                            // IO-safety, but nothing accessed after this point depends on
+                            // stdout/stderr pointing to a particular fd.
+                            cerr(unsafe { libc::dup2(stdioe.as_raw_fd(), fd) })?;
+                            Ok(())
+                        }),
+                    "failed to attach pty",
+                );
+            }
 
-        // SAFETY: Per the safety requirements of this function, args and env is a NULL
-        // terminated lists of C strings.
-        unsafe {
-            #[expect(
-                clippy::deref_addrof,
-                reason = "&mut environ triggers the deny-by-default static_mut_refs lint.
+            expect_no_panic(
+                close_range(3, c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC.cast_signed()),
+                "failed to `close_range",
+            );
+
+            // Set the group and user ID (derived from socket) as well as an empty
+            // supplementary group list.
+            expect_no_panic(
+                options.credentials.set_creds(),
+                "failed to set process credentials",
+            );
+
+            // WARNING: touching stdioe and thus expect_no_panic is no longer allowed after this point
+            // to prevent potential deadlocks.
+            expect_no_panic(
+                set_blocking(&std::io::stderr()),
+                "failed to set log pipe as blocking",
+            );
+
+            // SAFETY: Per the safety requirements of this function, args and env is a NULL
+            // terminated lists of C strings.
+            unsafe {
+                #[expect(
+                    clippy::deref_addrof,
+                    reason = "&mut environ triggers the deny-by-default static_mut_refs lint.
                 In this case we are single-threaded, so this write is fine."
-            )]
-            let old_environ =
-                mem::replace(&mut *&raw mut environ, options.envp.as_ptr().cast_mut());
-            libc::execvp(options.cmd.as_ptr(), options.args.as_ptr());
-            environ = old_environ;
-        };
+                )]
+                let old_environ =
+                    mem::replace(&mut *&raw mut environ, options.envp.as_ptr().cast_mut());
+                libc::execvp(options.cmd.as_ptr(), options.args.as_ptr());
+                environ = old_environ;
+            };
 
-        // If we reach this point, the exec failed.
-        // SAFETY: __errno_location() returns a pointer that can be dereferenced on the current
-        // thread without causing data races.
-        let err = unsafe { *libc::__errno_location() };
+            // If we reach this point, the exec failed.
+            // SAFETY: __errno_location() returns a pointer that can be dereferenced on the current
+            // thread without causing data races.
+            let err = unsafe { *libc::__errno_location() };
 
-        let _ = err_tx.write_all(&i32::to_ne_bytes(err));
-        _exit(1);
-    });
+            let _ = err_tx.write_all(&i32::to_ne_bytes(err));
+            _exit(1);
+        },
+    );
 
     let (pgid_sync_rx, pgid_sync_tx) =
         expect_no_panic(ipc_barrier::barrier(), "failed to create barrier pipe");
+
+    let (tcsetpgrp_sync_rx, tcsetpgrp_sync_tx) = tcsetpgrp_sync
+        .then(|| expect_no_panic(ipc_barrier::barrier(), "failed to create barrier pipe"))
+        .unzip();
 
     // SAFETY: We only run async-signal-safe functions inside the child process.
     (
         unsafe {
             expect_no_panic(
-                unsafe_fork!([pgid_sync_rx => pgid_sync_tx] child),
+                unsafe_fork!([
+                    pgid_sync_rx => pgid_sync_tx,
+                    tcsetpgrp_sync_tx => tcsetpgrp_sync_rx,
+                ] child),
                 "failed to fork",
             )
         },
         pgid_sync_rx,
+        tcsetpgrp_sync_tx,
     )
 }
