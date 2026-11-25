@@ -93,7 +93,7 @@ pub(super) fn manage(name: &str, pty: OwnedFd, mut event_pipe_rx: PipeReader) ->
                     match MonitorEvent::de(data[0]) {
                         MonitorEvent::Stopped => {
                             // Detach
-                            Ok(0)
+                            break 'outer;
                         }
                     }
                 }
@@ -101,9 +101,6 @@ pub(super) fn manage(name: &str, pty: OwnedFd, mut event_pipe_rx: PipeReader) ->
             };
 
             if terminated(res)? {
-                // FIXME error handling
-                let _ = client.notify_pty_detached(name);
-
                 break 'outer;
             }
         }
