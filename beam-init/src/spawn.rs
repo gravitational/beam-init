@@ -1,10 +1,10 @@
-use std::cmp;
 use std::ffi::{CStr, CString, NulError, c_char, c_int, c_uint};
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::ExitStatusExt;
 use std::ptr;
+use std::{cmp, mem};
 
 use libc::{
     POLLERR, POLLHUP, POLLIN, SIGCHLD, SIGCONT, SIGKILL, SIGTSTP, SIGTTOU, WNOHANG, killpg, pid_t,
@@ -129,7 +129,7 @@ pub(crate) fn spawn_service(
             CString::new(entry)
         })
         .collect::<Result<Vec<_>, NulError>>()?;
-    let mut envp = envp_store
+    let envp = envp_store
         .iter()
         .map(|p| p.as_ptr().cast_mut())
         .chain(Some(ptr::null_mut()))
@@ -180,13 +180,15 @@ pub(crate) fn spawn_service(
 
                 // SAFETY: args is a NULL terminated list of C strings.
                 let service_pid = fork_and_exec_with_creds_and_err_pipe(
-                    &cmd,
-                    &args,
-                    &mut envp,
-                    &config.credentials,
-                    Some(pty_fd.as_fd()),
+                    ExecOptions {
+                        cmd: &cmd,
+                        args: &args,
+                        envp: &envp,
+                        credentials: config.credentials,
+                        stdioe: Some(pty_fd.as_fd()),
+                        old_sigset: Some(old_sigset),
+                    },
                     err_tx,
-                    Some(old_sigset),
                     pgid_sync_tx,
                 );
 
@@ -297,13 +299,15 @@ pub(crate) fn spawn_service(
 
                 // SAFETY: args is a NULL terminated list of C strings.
                 let service_pid = fork_and_exec_with_creds_and_err_pipe(
-                    &cmd,
-                    &args,
-                    &mut envp,
-                    &config.credentials,
-                    None,
+                    ExecOptions {
+                        cmd: &cmd,
+                        args: &args,
+                        envp: &envp,
+                        credentials: config.credentials,
+                        stdioe: None,
+                        old_sigset: None,
+                    },
                     err_tx,
-                    None,
                     pgid_sync_tx,
                 );
 
@@ -364,26 +368,26 @@ fn set_log_stdioe(log_writer: OwnedFd) {
     );
 }
 
+struct ExecOptions<'a> {
+    cmd: &'a CStr,
+    args: &'a [*const c_char],
+    envp: &'a [*mut c_char],
+    credentials: Credentials,
+    stdioe: Option<BorrowedFd<'a>>,
+    old_sigset: Option<SignalSet>,
+}
+
 /// # Safety
 ///
-/// `args` must be a NULL terminated list of C strings.
-/// `envp` must be a NULL terminated list of C strings.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "function inherently manipulates a lot of process state"
-)]
+/// `options.args` must be a NULL terminated list of C strings.
+/// `options.envp` must be a NULL terminated list of C strings.
 unsafe fn fork_and_exec_with_creds_and_err_pipe(
-    cmd: &CStr,
-    args: &[*const c_char],
-    envp: &mut [*mut c_char],
-    credentials: &Credentials,
-    stdioe: Option<BorrowedFd<'_>>,
+    options: ExecOptions<'_>,
     mut err_tx: PipeWriter,
-    old_sigset: Option<SignalSet>,
     pgid_sync_tx: IpcBarrierNotify,
 ) -> pid_t {
     let child = move || {
-        if let Some(old_sigset) = old_sigset {
+        if let Some(old_sigset) = options.old_sigset {
             expect_no_panic(old_sigset.set_mask(), "failed to unblock SIGCHLD");
         }
 
@@ -411,7 +415,7 @@ unsafe fn fork_and_exec_with_creds_and_err_pipe(
 
         drop(pgid_sync_tx);
 
-        if let Some(stdioe) = stdioe {
+        if let Some(stdioe) = options.stdioe {
             // Set the pseudoterminal as stdin, stdout and stderr
             expect_no_panic(
                 [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO]
@@ -434,7 +438,10 @@ unsafe fn fork_and_exec_with_creds_and_err_pipe(
 
         // Set the group and user ID (derived from socket) as well as an empty
         // supplementary group list.
-        expect_no_panic(credentials.set_creds(), "failed to set process credentials");
+        expect_no_panic(
+            options.credentials.set_creds(),
+            "failed to set process credentials",
+        );
 
         // WARNING: touching stdioe and thus expect_no_panic is no longer allowed after this point
         // to prevent potential deadlocks.
@@ -446,8 +453,10 @@ unsafe fn fork_and_exec_with_creds_and_err_pipe(
         // SAFETY: Per the safety requirements of this function, args and env is a NULL
         // terminated lists of C strings.
         unsafe {
-            environ = envp.as_mut_ptr();
-            libc::execvp(cmd.as_ptr(), args.as_ptr())
+            let old_environ =
+                mem::replace(&mut *&raw mut environ, options.envp.as_ptr().cast_mut());
+            libc::execvp(options.cmd.as_ptr(), options.args.as_ptr());
+            environ = old_environ;
         };
 
         // If we reach this point, the exec failed.
