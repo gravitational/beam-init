@@ -342,4 +342,61 @@ mod tests {
             None
         );
     }
+
+    #[tokio::test]
+    async fn waiting_reader_is_woken_when_logs_are_dropped() {
+        use std::num::NonZeroUsize;
+        use std::time::Duration;
+
+        use tokio_stream::StreamExt;
+
+        let logs = super::Logs::new(
+            NonZeroUsize::new(8).unwrap(),
+            NonZeroUsize::new(80).unwrap(),
+        );
+        let reader = logs.new_reader();
+        let (waiting, blocked) = tokio::sync::oneshot::channel();
+        let follower = tokio::spawn(async move {
+            let mut reader = std::pin::pin!(reader);
+            let mut next_line = std::pin::pin!(reader.next());
+            tokio::select! {
+                biased;
+                line = &mut next_line => panic!("expected the reader to wait, got {line:?}"),
+                _ = std::future::ready(()) => waiting.send(()).unwrap(),
+            }
+            next_line.await
+        });
+        blocked.await.unwrap();
+
+        drop(logs);
+        let ended = tokio::time::timeout(Duration::from_millis(500), follower).await;
+        assert_eq!(
+            ended
+                .expect("waiting reader should be woken when logs are dropped")
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn reader_drains_pending_lines_after_logs_are_dropped() {
+        use std::num::NonZeroUsize;
+        use std::time::Duration;
+
+        use tokio_stream::StreamExt;
+
+        let logs = super::Logs::new(
+            NonZeroUsize::new(8).unwrap(),
+            NonZeroUsize::new(80).unwrap(),
+        );
+        let reader = logs.new_reader();
+        logs.queue.push("first".to_owned()).await;
+        logs.queue.push("second".to_owned()).await;
+        drop(logs);
+
+        let lines = tokio::time::timeout(Duration::from_millis(500), reader.collect::<Vec<_>>())
+            .await
+            .expect("reader should finish after draining the buffer");
+        assert_eq!(lines, ["first", "second"]);
+    }
 }
