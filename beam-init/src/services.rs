@@ -1168,6 +1168,20 @@ mod tests {
         Ok(())
     }
 
+    fn open_pty_slave(pty: &Pty) -> std::fs::File {
+        use std::os::fd::AsRawFd;
+        let unlocked: libc::c_int = 0;
+        // SAFETY: TIOCSPTLCK unlocks this pty master. The pointer is a valid c_int.
+        let rc = unsafe { libc::ioctl(pty.master.as_raw_fd(), libc::TIOCSPTLCK, &unlocked) };
+        assert_eq!(rc, 0, "unlockpt: {}", std::io::Error::last_os_error());
+
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pty.path)
+            .expect("open slave")
+    }
+
     #[test]
     fn pty_output_readable_after_service_exit() {
         use std::io::Read;
@@ -1175,16 +1189,7 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let pty = Pty::new().expect("pty");
-        let unlocked: libc::c_int = 0;
-        // SAFETY: TIOCSPTLCK unlocks this pty master. The pointer is a valid c_int.
-        let rc = unsafe { libc::ioctl(pty.master.as_raw_fd(), libc::TIOCSPTLCK, &unlocked) };
-        assert_eq!(rc, 0, "unlockpt: {}", std::io::Error::last_os_error());
-
-        let slave = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&pty.path)
-            .expect("open slave");
+        let slave = open_pty_slave(&pty);
         let slave_fd = slave.as_raw_fd();
 
         // SAFETY: the child only writes to the slave and _exit, both async-signal-safe.
@@ -1193,8 +1198,8 @@ mod tests {
             let msg = b"hello-from-pty\n";
             // SAFETY: slave_fd is the inherited pty slave; write length matches msg.
             unsafe {
-                libc::write(slave_fd, msg.as_ptr().cast(), msg.len());
-                libc::_exit(0);
+                let written = libc::write(slave_fd, msg.as_ptr().cast(), msg.len());
+                libc::_exit(if written == msg.len() as isize { 0 } else { 1 });
             }
         }
         assert!(pid > 0, "fork failed");
@@ -1213,7 +1218,16 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(zombie, "child {pid} did not become a zombie");
+        if !zombie {
+            // SAFETY: pid is our unreaped child. Kill it before waiting to bound cleanup.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "reap the test's own child if it times out"
+            )]
+            let _ = waitpid(pid, 0);
+            panic!("child {pid} did not become a zombie");
+        }
 
         let (tx_event, _rx) = mpsc::channel(1);
         let mut manager = ServiceManager::new(
@@ -1268,13 +1282,14 @@ mod tests {
         manager.handle_signal(info);
 
         match &manager.services["fast"].state.status {
-            ServiceStatus::Exited(_) => {}
+            ServiceStatus::Exited(status) => assert!(status.success(), "{status}"),
             other => panic!("expected Exited after SIGCHLD, got {other:?}"),
         }
 
         let fd = manager
             .get_pty(Credentials::root(), "fast".to_owned())
             .expect("pty master must stay readable after the service exits");
+        beam_init::system::set_nonblocking(&fd).expect("set nonblocking PTY master");
         let mut file = std::fs::File::from(fd);
         let mut output = Vec::new();
         let mut buf = [0u8; 256];
@@ -1292,6 +1307,69 @@ mod tests {
             text.contains("hello-from-pty"),
             "missing service output in retained pty: {text:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn retained_pty_closes_on_restart_and_prune() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::ExitStatusExt;
+
+        let (tx_event, _rx) = mpsc::channel(1);
+        let mut manager = ServiceManager::new(
+            crate::signal_stream::OldSigmask::for_test(),
+            tx_event,
+            Vec::new(),
+            NonZeroUsize::new(8).unwrap(),
+            NonZeroUsize::new(1024).unwrap(),
+            CancellationToken::new(),
+        );
+        manager
+            .create_service(
+                "fast".to_owned(),
+                ServiceConfig {
+                    cmd: "echo".to_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    labels: BTreeMap::new(),
+                    liveness: None,
+                    pty: true,
+                    credentials: Credentials::root(),
+                    graceful_termination_period: 5,
+                },
+            )
+            .unwrap();
+
+        for intent in [AfterStop::Restart(StartReason::User), AfterStop::Prune] {
+            let pty = Pty::new().expect("pty");
+            let slave = open_pty_slave(&pty);
+            let service = manager.services.get_mut("fast").unwrap();
+            service.state.retained_pty = Some(pty);
+            service.set_status(ServiceStatus::Exited(ExitStatus::from_raw(0)));
+            // Reject the restart before fork so the test needs no child or privileged setup.
+            service.config.cmd = "\0".to_owned();
+
+            let result = manager.terminate_service(Credentials::root(), "fast", intent);
+            match intent {
+                AfterStop::Restart(_) => {
+                    assert!(matches!(result, Err(ServiceError::SpawnFailed { .. })))
+                }
+                AfterStop::Prune => {
+                    result.unwrap();
+                    assert!(!manager.services.contains_key("fast"));
+                }
+                _ => unreachable!(),
+            }
+
+            // The slave reports hangup only once the last master reference is closed.
+            let mut poll_fd = libc::pollfd {
+                fd: slave.as_raw_fd(),
+                events: 0,
+                revents: 0,
+            };
+            // SAFETY: poll_fd is an initialized pollfd, and the slave is still open.
+            assert_eq!(unsafe { libc::poll(&mut poll_fd, 1, 0) }, 1, "{intent:?}");
+            assert_ne!(poll_fd.revents & libc::POLLHUP, 0, "{intent:?}");
+        }
     }
 }
 
