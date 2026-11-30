@@ -7,8 +7,8 @@ use std::ptr;
 use std::{cmp, mem};
 
 use libc::{
-    POLLERR, POLLHUP, POLLIN, SIGCHLD, SIGCONT, SIGKILL, SIGTSTP, SIGTTOU, WNOHANG, killpg, pid_t,
-    poll, pollfd, tcsetpgrp,
+    POLLERR, POLLHUP, POLLIN, SIGCHLD, SIGCONT, SIGKILL, SIGTSTP, SIGTTOU, WNOHANG, pid_t, poll,
+    pollfd, tcsetpgrp,
 };
 
 use crate::api_impl::Credentials;
@@ -20,8 +20,8 @@ use beam_init::system::pty::PtyClient;
 use beam_init::system::signal_set::SignalSet;
 use beam_init::system::signalfd::SignalFd;
 use beam_init::system::{
-    _exit, cerr, close_range, exit_with_signal, getpid, getrlimit, ipc_barrier, set_blocking,
-    set_nonblocking, setpgid, setrlimit, setsid, waitpid,
+    _exit, cerr, close_range, exit_with_signal, getpid, getrlimit, ipc_barrier, kill_process_group,
+    set_blocking, set_nonblocking, setpgid, setrlimit, setsid, waitpid,
 };
 
 unsafe extern "C" {
@@ -217,6 +217,7 @@ pub(crate) fn spawn_service(
                     },
                 ];
                 expect_no_panic(
+                    // SAFETY: A valid pointer to a mutable array of pollfds is passed
                     cerr(unsafe { poll(fds.as_mut_ptr(), 2, -1) }),
                     "failed to `poll`",
                 );
@@ -228,26 +229,28 @@ pub(crate) fn spawn_service(
                     match cmd {
                         MonitorCommand::Signal(signal) => {
                             expect_no_panic(
-                                cerr(unsafe { killpg(service_pid, signal) }),
+                                kill_process_group(service_pid, signal),
                                 "failed to `killpg`",
                             );
                         }
                         MonitorCommand::Foreground => {
                             expect_no_panic(
+                                // SAFETY: A valid fd is passed
                                 cerr(unsafe { tcsetpgrp(pty_fd.as_raw_fd(), service_pid) }),
                                 "failed to `tcsetpgrp`",
                             );
                             expect_no_panic(
-                                cerr(unsafe { killpg(service_pid, SIGCONT) }),
+                                kill_process_group(service_pid, SIGCONT),
                                 "failed to send SIGCONT",
                             );
                         }
                         MonitorCommand::Background => {
                             expect_no_panic(
-                                cerr(unsafe { killpg(service_pid, SIGTSTP) }),
+                                kill_process_group(service_pid, SIGTSTP),
                                 "failed to send SIGTSTP",
                             );
                             expect_no_panic(
+                                // SAFETY: A valid fd is passed
                                 cerr(unsafe { tcsetpgrp(pty_fd.as_raw_fd(), self_pid) }),
                                 "failed to `tcsetpgrp`",
                             );
@@ -258,7 +261,7 @@ pub(crate) fn spawn_service(
 
                 if fds[0].revents & (POLLERR | POLLHUP) != 0 {
                     // beam-init probably got killed
-                    unsafe { killpg(service_pid, SIGKILL) };
+                    let _ = kill_process_group(service_pid, SIGKILL);
                 }
 
                 if fds[1].revents & POLLIN != 0 {
@@ -462,6 +465,11 @@ unsafe fn fork_and_exec_with_creds_and_err_pipe(
         // SAFETY: Per the safety requirements of this function, args and env is a NULL
         // terminated lists of C strings.
         unsafe {
+            #[expect(
+                clippy::deref_addrof,
+                reason = "&mut environ triggers the deny-by-default static_mut_refs lint.
+                In this case we are single-threaded, so this write is fine."
+            )]
             let old_environ =
                 mem::replace(&mut *&raw mut environ, options.envp.as_ptr().cast_mut());
             libc::execvp(options.cmd.as_ptr(), options.args.as_ptr());
