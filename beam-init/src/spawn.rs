@@ -1,10 +1,10 @@
+use std::cmp;
 use std::ffi::{CStr, CString, NulError, c_char, c_int, c_uint};
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::ExitStatusExt;
 use std::ptr;
-use std::{cmp, mem};
 
 use libc::{
     POLLERR, POLLHUP, POLLIN, SIGCHLD, SIGCONT, SIGKILL, SIGTSTP, SIGTTOU, WNOHANG, pid_t, poll,
@@ -394,11 +394,7 @@ unsafe fn fork_and_exec_with_creds_and_err_pipe(
     options: ExecOptions<'_>,
     mut err_tx: PipeWriter,
 ) -> (pid_t, IpcBarrierWaiter) {
-    fn force_fnonce<T, U>(f: impl FnOnce(T) -> U) -> impl FnOnce(T) -> U {
-        f
-    }
-
-    let child = force_fnonce(move |pgid_sync_tx: IpcBarrierNotify| {
+    let child = move |pgid_sync_tx: IpcBarrierNotify| {
         if let Some(old_sigset) = options.old_sigset {
             expect_no_panic(old_sigset.set_mask(), "failed to unblock SIGCHLD");
         }
@@ -465,13 +461,7 @@ unsafe fn fork_and_exec_with_creds_and_err_pipe(
         // SAFETY: Per the safety requirements of this function, args and env is a NULL
         // terminated lists of C strings.
         unsafe {
-            #[expect(
-                clippy::deref_addrof,
-                reason = "&mut environ triggers the deny-by-default static_mut_refs lint.
-                In this case we are single-threaded, so this write is fine."
-            )]
-            let old_environ =
-                mem::replace(&mut *&raw mut environ, options.envp.as_ptr().cast_mut());
+            let old_environ = ptr::replace(&raw mut environ, options.envp.as_ptr().cast_mut());
             libc::execvp(options.cmd.as_ptr(), options.args.as_ptr());
             environ = old_environ;
         };
@@ -483,7 +473,7 @@ unsafe fn fork_and_exec_with_creds_and_err_pipe(
 
         let _ = err_tx.write_all(&i32::to_ne_bytes(err));
         _exit(1);
-    });
+    };
 
     let (pgid_sync_rx, pgid_sync_tx) =
         expect_no_panic(ipc_barrier::barrier(), "failed to create barrier pipe");

@@ -16,10 +16,11 @@ impl Drop for DropBomb {
 /// # Safety
 ///
 /// Unless the process is single threaded, only async-signal-safe functions may
-/// be called inside the block.
+/// be called inside the passed closure.
 #[macro_export]
 macro_rules! unsafe_fork {
-    ([$($parent:ident => $child:ident),* $(,)?] $f:expr) => {
+    ([$($parent:ident => $child:ident),* $(,)?] $f:expr) => {{
+        let mut f = $f;
         match $crate::system::cerr(libc::fork()) {
             Ok(0) => {
                 // Ensure we never unwind out of this function in the forked process
@@ -28,13 +29,13 @@ macro_rules! unsafe_fork {
                 $(drop($parent);)*
 
                 // Ensure that the provided closure diverges.
-                match $f($($child),*) {}
+                match f($($child),*) {}
             }
             res => {
                 $(drop($child);)*
                 res
             }
         }
-    };
+    }};
 }
 pub use unsafe_fork;
