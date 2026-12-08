@@ -55,7 +55,7 @@ pub(super) fn manage(name: &str, pty: OwnedFd) -> io::Result<()> {
     )?;
 
     let mut events = mio::Events::with_capacity(1024);
-    loop {
+    'outer: loop {
         tty.sync(&app)?;
         poller.poll(&mut events, None)?;
         for event in &events {
@@ -76,7 +76,7 @@ pub(super) fn manage(name: &str, pty: OwnedFd) -> io::Result<()> {
                         libc::SIGTSTP => {
                             // Suspend was received, detach
                             client.notify_pty_detached(name).map_err(io::Error::other)?;
-                            Ok(0)
+                            break 'outer;
                         }
                         _ => unreachable!("An unexpected signal was caught"),
                     }
@@ -85,26 +85,23 @@ pub(super) fn manage(name: &str, pty: OwnedFd) -> io::Result<()> {
             };
 
             if terminated(res)? {
-                drop(tty); // Restore tty config
-                println!();
-                return Ok(());
+                break 'outer;
             }
         }
     }
+
+    drop(tty); // Restore tty config
+    println!();
+    Ok(())
 }
 
 fn terminated<T>(result: io::Result<T>) -> io::Result<bool> {
     match result {
+        // EOF and EIO indicate the pty client or user tty has been closed
         Ok(_) => Ok(true),
-        Err(err) => {
-            if err.raw_os_error() == Some(libc::EIO) {
-                Ok(true)
-            } else if err.kind() == io::ErrorKind::WouldBlock {
-                Ok(false)
-            } else {
-                Err(err)
-            }
-        }
+        Err(err) if err.raw_os_error() == Some(libc::EIO) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Err(err) => Err(err),
     }
 }
 
