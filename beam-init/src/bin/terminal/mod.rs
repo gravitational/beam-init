@@ -1,6 +1,7 @@
 use std::fs::File;
-use std::io::{self, PipeReader, Read};
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
 
 use beam_init::MonitorEvent;
 use beam_init::system::set_nonblocking;
@@ -11,7 +12,7 @@ mod user_term;
 use beam_init_client::blocking::Client;
 use user_term::UserTerm;
 
-pub(super) fn manage(name: &str, pty: OwnedFd, mut event_pipe_rx: PipeReader) -> io::Result<()> {
+pub(super) fn manage(name: &str, pty: OwnedFd, mut event_pipe_rx: UnixStream) -> io::Result<()> {
     let mut app = File::from(pty);
     let mut tty = UserTerm::open()?;
 

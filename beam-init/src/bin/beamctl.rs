@@ -1,4 +1,7 @@
 use std::collections::BTreeMap;
+use std::io::Write;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::process;
 use std::time::Duration;
 
@@ -6,6 +9,7 @@ use clap::{CommandFactory, Parser};
 use clap_complete::{Shell, generate};
 
 use beam_init::system::getrandom;
+use beam_init::system::unix_socket::socket_recv_fd;
 use beam_init::{BOOTSTRAP_NAME, sanitize};
 use beam_init_api::{Probe, ServiceStatusKind};
 use beam_init_client::blocking::Client;
@@ -504,20 +508,13 @@ fn attach(client: Client, name: String) {
 }
 
 /// Retrieve a file descriptor over the dedicated socket
-fn get_pty_from_store(name: &str) -> Option<(std::os::fd::OwnedFd, std::io::PipeReader)> {
-    use std::io::PipeReader;
-    use std::io::Write;
-    use std::os::unix::net::UnixStream;
-
-    use beam_init::system::unix_socket::socket_recv_fd;
-
+fn get_pty_from_store(name: &str) -> Option<(OwnedFd, UnixStream)> {
     let mut socket = UnixStream::connect(beam_init_api::PTY_SOCKET_PATH).unwrap();
     socket.write_all(&[name.len().try_into().unwrap()]).unwrap();
     socket.write_all(name.as_bytes()).unwrap();
 
     let (_len, pty_fd) = socket_recv_fd(&socket, &mut [0]).unwrap();
-    let (_len, event_fd) = socket_recv_fd(&socket, &mut [0]).unwrap();
-    pty_fd.zip(event_fd.map(PipeReader::from))
+    pty_fd.zip(Some(socket))
 }
 
 /// Checks whether all the values indexed by selector have the indicated values
