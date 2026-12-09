@@ -14,7 +14,7 @@ use axum::response::{IntoResponse, Response};
 use futures_core::Stream;
 use libc::{SIGCHLD, SIGCONT, SIGINT, SIGKILL, SIGSTOP, SIGTERM, WNOHANG, pid_t, signalfd_siginfo};
 use reqwest::{StatusCode, redirect};
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
 use tokio::task::AbortHandle;
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
@@ -154,13 +154,13 @@ pub(crate) enum ServiceStatus {
     /// The service is currently running.
     Running {
         process: ServiceProcess,
-        pty: Option<(Arc<Pty>, PathBuf)>,
+        pty: Option<(Arc<Mutex<Pty>>, PathBuf)>,
     },
 
     /// The service is frozen (using SIGSTOP) but can be thawed (SIGCONT).
     Frozen {
         process: ServiceProcess,
-        pty: Option<(Arc<Pty>, PathBuf)>,
+        pty: Option<(Arc<Mutex<Pty>>, PathBuf)>,
     },
 
     /// The service has been requested to terminate and is in the process of shutting down.
@@ -558,7 +558,7 @@ impl ServiceManager {
                         main_pid: child_pid,
                         cmd_tx,
                     },
-                    pty: pty.map(|(pty, ptsname)| (Arc::new(pty), ptsname)),
+                    pty: pty.map(|(pty, ptsname)| (Arc::new(Mutex::new(pty)), ptsname)),
                 });
                 service.spawn_liveness_probe(name.to_owned(), tx_event);
                 Ok(())
@@ -787,7 +787,7 @@ impl ServiceManager {
         &self,
         credentials: Credentials,
         name: String,
-    ) -> Result<Arc<Pty>, ServiceError> {
+    ) -> Result<Arc<Mutex<Pty>>, ServiceError> {
         let service = self.get_service(credentials, &name)?;
         match &service.state.status {
             ServiceStatus::Running { pty, .. } | ServiceStatus::Frozen { pty, .. } => {

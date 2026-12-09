@@ -8,7 +8,7 @@ use std::{env, process};
 use beam_init::system::pty::Pty;
 use clap::Parser;
 use libc::{SIGCHLD, SIGINT, SIGTERM, signalfd_siginfo};
-use tokio::sync::oneshot;
+use tokio::sync::{Mutex, oneshot};
 
 use crate::api_impl::Credentials;
 use crate::services::{AfterStop, ServiceManager, ServiceStatus, StartReason};
@@ -46,7 +46,7 @@ enum Event {
     },
     GetPty {
         name: String,
-        tx: oneshot::Sender<Arc<Pty>>,
+        tx: oneshot::Sender<Arc<Mutex<Pty>>>,
         credentials: Credentials,
     },
     Signal(signalfd_siginfo),
