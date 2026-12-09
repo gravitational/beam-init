@@ -5,7 +5,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use libc::{TIOCGPTPEER, TIOCSPTLCK, uid_t};
+use libc::{TIOCGPTPEER, TIOCSCTTY, TIOCSPTLCK, uid_t};
 
 use crate::system::cerr;
 
@@ -16,12 +16,15 @@ pub struct Pty {
 }
 
 #[derive(Debug)]
-pub struct PtyClient<'a> {
-    master: BorrowedFd<'a>,
+pub struct PtyClient {
+    client: OwnedFd,
 }
 
 impl Pty {
-    pub fn new() -> io::Result<Self> {
+    /// Create a PTY master/client pair.
+    ///
+    /// The given uid will be the owner of the client side of the PTY.
+    pub fn new(uid: uid_t) -> io::Result<(Self, PtyClient)> {
         let flags = libc::O_RDWR | libc::O_NOCTTY;
 
         // SAFETY:
@@ -48,37 +51,9 @@ impl Pty {
             Path::new(OsStr::from_bytes(c_str.to_bytes()))
         };
 
-        Ok(Pty {
-            master,
-            path: pts_name.to_owned(),
-        })
-    }
-
-    pub fn client(&self) -> PtyClient<'_> {
-        PtyClient {
-            master: self.master.as_fd(),
-        }
-    }
-}
-
-impl AsFd for Pty {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.master.as_fd()
-    }
-}
-
-impl<'a> PtyClient<'a> {
-    /// Associate the client side of the PTY to the current process
-    ///
-    /// The given uid will be the owner of the client side of the PTY.
-    pub fn make_tty(self, uid: uid_t) -> io::Result<OwnedFd> {
-        let master = self.master;
-
         // Equivalent to unlockpt, but async-signal-safe
         // SAFETY: this ioctl is safe to call (and is being fed the correct file descriptor)
-        unsafe {
-            cerr(libc::ioctl(master.as_raw_fd(), TIOCSPTLCK, &(0 as c_int)))?;
-        }
+        unsafe { cerr(libc::ioctl(master.as_raw_fd(), TIOCSPTLCK, &(0 as c_int)))? };
 
         // Equivalent to opening the result of ptsname, except works even when
         // devpts is not mounted at the expected location.
@@ -88,7 +63,7 @@ impl<'a> PtyClient<'a> {
         let client = unsafe {
             // NOTE: Opening terminal device makes that the controlling terminal for this session;
             // so by not passing O_NOCTTY we can avoid the TIOCSCTTY ioctl
-            let fd = cerr(libc::ioctl(master.as_raw_fd(), TIOCGPTPEER, libc::O_RDWR))?;
+            let fd = cerr(libc::ioctl(master.as_raw_fd(), TIOCGPTPEER, flags))?;
             OwnedFd::from_raw_fd(fd)
         };
 
@@ -106,10 +81,29 @@ impl<'a> PtyClient<'a> {
         // they just assume that the pty is created by the user who will access
         // the pty client and merely checks if the fd is a valid pty in grantpt.
         // SAFETY: this function is safe to call (and is being fed the correct file descriptor)
-        unsafe {
-            cerr(libc::fchown(client.as_raw_fd(), uid, stat.st_gid))?;
-        }
+        unsafe { cerr(libc::fchown(client.as_raw_fd(), uid, stat.st_gid))? };
 
-        Ok(client)
+        Ok((
+            Pty {
+                master,
+                path: pts_name.to_owned(),
+            },
+            PtyClient { client },
+        ))
+    }
+}
+
+impl AsFd for Pty {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.master.as_fd()
+    }
+}
+
+impl PtyClient {
+    /// Associate the client side of the PTY to the current process
+    pub fn make_ctty(self) -> io::Result<OwnedFd> {
+        // SAFETY: this ioctl is safe to call (and is being fed the correct file descriptor)
+        unsafe { cerr(libc::ioctl(self.client.as_raw_fd(), TIOCSCTTY, 0))? };
+        Ok(self.client)
     }
 }

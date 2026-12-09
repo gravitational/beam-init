@@ -522,12 +522,12 @@ impl ServiceManager {
             StartReason::Automatic => service.state.automatic_restart_attempts.saturating_add(1),
         };
 
-        let mut pty = service
+        let (pty, pty_client) = service
             .config
             .pty
-            .then(Pty::new)
+            .then(|| Pty::new(service.config.credentials.uid))
             .transpose()
-            .map_err(|err| {
+            .map_err(|err: io::Error| {
                 let err_str = err.to_string();
                 println!("[{name}] Failed to create a pty: {err_str}");
                 service.set_status(ServiceStatus::Error(err));
@@ -535,7 +535,8 @@ impl ServiceManager {
                     cmd: service.config.cmd.clone(),
                     err: err_str,
                 }
-            })?;
+            })?
+            .unzip();
 
         let log_writer = service
             .state
@@ -543,14 +544,12 @@ impl ServiceManager {
             .new_writer()
             .expect("failed to create log writer");
 
-        let pty_client = pty.as_mut().map(|terminal| {
+        if let Some(pty) = &pty {
             add_single_log_message(
                 &service.state.logs,
-                format!("[process connected to pty: {}]", terminal.path.display()),
+                format!("[process connected to pty: {}]", pty.path.display()),
             );
-
-            terminal.client()
-        });
+        }
 
         match spawn_service(old_sigmask, &service.config, log_writer, pty_client) {
             Ok((child_pid, cmd_tx)) => {
