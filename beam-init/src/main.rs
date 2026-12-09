@@ -1,11 +1,11 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 use std::collections::BTreeMap;
-use std::os::fd::OwnedFd;
 use std::os::unix::process::ExitStatusExt;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::{env, process};
 
+use beam_init::system::pty::Pty;
 use clap::Parser;
 use libc::{SIGCHLD, SIGINT, SIGTERM, signalfd_siginfo};
 use tokio::sync::oneshot;
@@ -46,7 +46,7 @@ enum Event {
     },
     GetPty {
         name: String,
-        tx: oneshot::Sender<OwnedFd>,
+        tx: oneshot::Sender<Arc<Pty>>,
         credentials: Credentials,
     },
     Signal(signalfd_siginfo),
