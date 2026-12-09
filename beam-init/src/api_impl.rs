@@ -506,11 +506,11 @@ impl From<&crate::services::ServiceStatus> for beam_init_api::ServiceStatus {
             crate::services::ServiceStatus::Stopped => ServiceStatus::Stopped,
             crate::services::ServiceStatus::Running { process, pty } => ServiceStatus::Running {
                 main_pid: process.main_pid,
-                pty: pty.as_ref().map(|pty| pty.path.clone()),
+                pty: pty.as_ref().map(|pty| pty.1.clone()),
             },
             crate::services::ServiceStatus::Frozen { process, pty } => ServiceStatus::Frozen {
                 main_pid: process.main_pid,
-                pty: pty.as_ref().map(|pty| pty.path.clone()),
+                pty: pty.as_ref().map(|pty| pty.1.clone()),
             },
             crate::services::ServiceStatus::Stopping {
                 process,

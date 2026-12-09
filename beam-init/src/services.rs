@@ -154,13 +154,13 @@ pub(crate) enum ServiceStatus {
     /// The service is currently running.
     Running {
         process: ServiceProcess,
-        pty: Option<Arc<Pty>>,
+        pty: Option<(Arc<Pty>, PathBuf)>,
     },
 
     /// The service is frozen (using SIGSTOP) but can be thawed (SIGCONT).
     Frozen {
         process: ServiceProcess,
-        pty: Option<Arc<Pty>>,
+        pty: Option<(Arc<Pty>, PathBuf)>,
     },
 
     /// The service has been requested to terminate and is in the process of shutting down.
@@ -544,10 +544,10 @@ impl ServiceManager {
             .new_writer()
             .expect("failed to create log writer");
 
-        if let Some(pty) = &pty {
+        if let Some((_, pts_name)) = &pty {
             add_single_log_message(
                 &service.state.logs,
-                format!("[process connected to pty: {}]", pty.path.display()),
+                format!("[process connected to pty: {}]", pts_name.display()),
             );
         }
 
@@ -558,7 +558,7 @@ impl ServiceManager {
                         main_pid: child_pid,
                         cmd_tx,
                     },
-                    pty: pty.map(Arc::new),
+                    pty: pty.map(|(pty, ptsname)| (Arc::new(pty), ptsname)),
                 });
                 service.spawn_liveness_probe(name.to_owned(), tx_event);
                 Ok(())
@@ -792,7 +792,7 @@ impl ServiceManager {
         match &service.state.status {
             ServiceStatus::Running { pty, .. } | ServiceStatus::Frozen { pty, .. } => {
                 if let Some(pty) = pty {
-                    Ok(Arc::clone(pty))
+                    Ok(Arc::clone(&pty.0))
                 } else {
                     Err(ServiceError::NoPty { name })
                 }

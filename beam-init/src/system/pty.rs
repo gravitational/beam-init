@@ -11,8 +11,7 @@ use crate::system::cerr;
 
 #[derive(Debug)]
 pub struct Pty {
-    pub master: OwnedFd,
-    pub path: PathBuf,
+    master: OwnedFd,
 }
 
 #[derive(Debug)]
@@ -24,7 +23,7 @@ impl Pty {
     /// Create a PTY master/client pair.
     ///
     /// The given uid will be the owner of the client side of the PTY.
-    pub fn new(uid: uid_t) -> io::Result<(Self, PtyClient)> {
+    pub fn new(uid: uid_t) -> io::Result<((Self, PathBuf), PtyClient)> {
         let flags = libc::O_RDWR | libc::O_NOCTTY;
 
         // SAFETY:
@@ -83,13 +82,7 @@ impl Pty {
         // SAFETY: this function is safe to call (and is being fed the correct file descriptor)
         unsafe { cerr(libc::fchown(client.as_raw_fd(), uid, stat.st_gid))? };
 
-        Ok((
-            Pty {
-                master,
-                path: pts_name.to_owned(),
-            },
-            PtyClient { client },
-        ))
+        Ok(((Pty { master }, pts_name.to_owned()), PtyClient { client }))
     }
 }
 
