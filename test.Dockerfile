@@ -19,7 +19,7 @@ RUN --mount=type=cache,target=/src/target \
 
 FROM debian:trixie
 
-RUN apt-get install --update -y python3 python3-psutil
+RUN apt-get install --update -y python3 python3-psutil less gdb lsof vim
 
 COPY --from=builder /beam-init /bin/init
 COPY --from=builder /beamctl /bin/beamctl

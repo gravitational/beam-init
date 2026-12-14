@@ -7,13 +7,14 @@ use std::os::unix::process::ExitStatusExt;
 use std::ptr;
 
 use libc::{
-    POLLERR, POLLHUP, POLLIN, SIGCHLD, SIGCONT, SIGKILL, SIGTSTP, SIGTTOU, WNOHANG, pid_t, poll,
+    POLLERR, POLLHUP, POLLIN, SIGCHLD, SIGCONT, SIGKILL, SIGTTOU, WNOHANG, WUNTRACED, pid_t, poll,
     pollfd, tcsetpgrp,
 };
 
 use crate::api_impl::Credentials;
 use crate::services::ServiceConfig;
 use crate::signal_stream::OldSigmask;
+use beam_init::MonitorEvent;
 use beam_init::system::fork::unsafe_fork;
 use beam_init::system::ipc_barrier::{IpcBarrierNotify, IpcBarrierWaiter};
 use beam_init::system::pty::PtyClient;
@@ -55,17 +56,12 @@ impl MonitorCommandSender {
     pub(crate) fn foreground(&mut self) -> io::Result<()> {
         self.send(MonitorCommand::Foreground)
     }
-
-    pub(crate) fn background(&mut self) -> io::Result<()> {
-        self.send(MonitorCommand::Background)
-    }
 }
 
 #[derive(Debug)]
 enum MonitorCommand {
     Signal(c_int),
     Foreground,
-    Background,
 }
 
 impl MonitorCommand {
@@ -75,7 +71,6 @@ impl MonitorCommand {
                 (sig.cast_unsigned()).try_into().expect("invalid signal")
             }
             MonitorCommand::Foreground => -1i8,
-            MonitorCommand::Background => -2,
         }
         .cast_unsigned()
     }
@@ -83,7 +78,6 @@ impl MonitorCommand {
     fn de(b: u8) -> MonitorCommand {
         match b.cast_signed() {
             -1 => MonitorCommand::Foreground,
-            -2 => MonitorCommand::Background,
             b if b >= 0 => MonitorCommand::Signal(b.into()),
             _ => unreachable!(),
         }
@@ -105,7 +99,7 @@ pub(crate) fn spawn_service(
     config: &ServiceConfig,
     log_writer: OwnedFd,
     pty: Option<PtyClient<'_>>,
-) -> io::Result<(pid_t, Option<MonitorCommandSender>)> {
+) -> io::Result<(pid_t, Option<(MonitorCommandSender, PipeReader)>)> {
     let cmd = CString::new(config.cmd.clone())?;
 
     let args = config
@@ -141,6 +135,7 @@ pub(crate) fn spawn_service(
                  err_tx: PipeWriter,
                  mut pid_tx: PipeWriter,
                  mut cmd_rx: PipeReader,
+                 mut event_tx: PipeWriter,
                  mut cmd_sync_tx: PipeWriter| {
         // Make sure we don't block when writing an error, even if the
         // log pipe is full. Otherwise the main process and the monitor
@@ -173,7 +168,7 @@ pub(crate) fn spawn_service(
             let mut signals = expect_no_panic(SignalFd::new(&sigset), "failed to create signalfd");
 
             // SAFETY: args is a NULL terminated list of C strings.
-            let (service_pid, pgid_sync_rx) = unsafe {
+            let (service_pid, pgid_sync_rx, tcsetpgrp_sync_tx) = unsafe {
                 fork_and_exec_with_creds_and_err_pipe(
                     ExecOptions {
                         cmd: &cmd,
@@ -184,6 +179,7 @@ pub(crate) fn spawn_service(
                         old_sigset: Some(old_sigset),
                     },
                     err_tx,
+                    true,
                 )
             };
 
@@ -195,6 +191,14 @@ pub(crate) fn spawn_service(
             );
 
             expect_no_panic(pgid_sync_rx.wait(), "failed to read from pgid sync pipe");
+
+            expect_no_panic(
+                // SAFETY: A valid fd is passed
+                cerr(unsafe { tcsetpgrp(pty_fd.as_raw_fd(), service_pid) }),
+                "failed to `tcsetpgrp`",
+            );
+
+            drop(tcsetpgrp_sync_tx);
 
             // If we don't block SIGTTOU, tcsetpgrp while the service is in the foreground will
             // give ENOTTY.
@@ -244,17 +248,6 @@ pub(crate) fn spawn_service(
                                 "failed to send SIGCONT",
                             );
                         }
-                        MonitorCommand::Background => {
-                            expect_no_panic(
-                                kill_process_group(service_pid, SIGTSTP),
-                                "failed to send SIGTSTP",
-                            );
-                            expect_no_panic(
-                                // SAFETY: A valid fd is passed
-                                cerr(unsafe { tcsetpgrp(pty_fd.as_raw_fd(), self_pid) }),
-                                "failed to `tcsetpgrp`",
-                            );
-                        }
                     }
                     expect_no_panic(cmd_sync_tx.write_all(&[0]), "failed to write to sync pipe");
                 }
@@ -275,10 +268,12 @@ pub(crate) fn spawn_service(
                         reason = "forked monitor doesn't have SIGCHLD handler"
                     )]
                     while let Some((pid, status)) =
-                        expect_no_panic(waitpid(-1, WNOHANG), "failed to `waitpid")
+                        expect_no_panic(waitpid(-1, WNOHANG | WUNTRACED), "failed to `waitpid")
                     {
                         if pid != service_pid {
                             // Nothing to do. Not the main process of the service.
+                        } else if status.stopped_signal().is_some() {
+                            let _ = event_tx.write_all(&[MonitorEvent::Stopped.ser()]);
                         } else if let Some(code) = status.code() {
                             _exit(code);
                         } else if let Some(signal) = status.signal() {
@@ -295,7 +290,7 @@ pub(crate) fn spawn_service(
             // to be a tty.
 
             // SAFETY: args is a NULL terminated list of C strings.
-            let (service_pid, _pgid_sync_rx) = unsafe {
+            let (service_pid, _pgid_sync_rx, _tcsetpgrp_sync_tx) = unsafe {
                 fork_and_exec_with_creds_and_err_pipe(
                     ExecOptions {
                         cmd: &cmd,
@@ -306,6 +301,7 @@ pub(crate) fn spawn_service(
                         old_sigset: None,
                     },
                     err_tx,
+                    false,
                 )
             };
 
@@ -323,6 +319,7 @@ pub(crate) fn spawn_service(
     let (mut pid_rx, pid_tx) = io::pipe()?;
     let (cmd_rx, cmd_tx) = io::pipe()?;
     let (cmd_sync_rx, cmd_sync_tx) = io::pipe()?;
+    let (event_rx, event_tx) = io::pipe()?;
     // SAFETY: We only run async-signal-safe functions inside the child process.
     unsafe {
         unsafe_fork!([
@@ -330,6 +327,7 @@ pub(crate) fn spawn_service(
             err_rx => err_tx,
             pid_rx => pid_tx,
             cmd_tx => cmd_rx,
+            event_rx => event_tx,
             cmd_sync_rx => cmd_sync_tx,
         ] child)?
     };
@@ -341,7 +339,7 @@ pub(crate) fn spawn_service(
             pid_rx.read_exact(&mut child_pid)?;
             Ok((
                 pid_t::from_ne_bytes(child_pid),
-                has_pty.then(|| MonitorCommandSender(cmd_tx, cmd_sync_rx)),
+                has_pty.then(|| (MonitorCommandSender(cmd_tx, cmd_sync_rx), event_rx)),
             ))
         }
         Ok(()) => Err(io::Error::from_raw_os_error(i32::from_ne_bytes(err))),
@@ -393,8 +391,10 @@ struct ExecOptions<'a> {
 unsafe fn fork_and_exec_with_creds_and_err_pipe(
     options: ExecOptions<'_>,
     mut err_tx: PipeWriter,
-) -> (pid_t, IpcBarrierWaiter) {
-    let child = move |pgid_sync_tx: IpcBarrierNotify| {
+    tcsetpgrp_sync: bool,
+) -> (pid_t, IpcBarrierWaiter, Option<IpcBarrierNotify>) {
+    let child = move |pgid_sync_tx: IpcBarrierNotify,
+                      tcsetpgrp_sync_rx: Option<IpcBarrierWaiter>| {
         if let Some(old_sigset) = options.old_sigset {
             expect_no_panic(old_sigset.set_mask(), "failed to unblock SIGCHLD");
         }
@@ -422,6 +422,12 @@ unsafe fn fork_and_exec_with_creds_and_err_pipe(
         expect_no_panic(setpgid(0, 0), "failed to `setpgid`");
 
         drop(pgid_sync_tx);
+        if let Some(tcsetpgrp_sync_rx) = tcsetpgrp_sync_rx {
+            expect_no_panic(
+                tcsetpgrp_sync_rx.wait(),
+                "failed to wait for tcsetpgrp barrier",
+            );
+        }
 
         if let Some(stdioe) = options.stdioe {
             // Set the pseudoterminal as stdin, stdout and stderr
@@ -478,14 +484,22 @@ unsafe fn fork_and_exec_with_creds_and_err_pipe(
     let (pgid_sync_rx, pgid_sync_tx) =
         expect_no_panic(ipc_barrier::barrier(), "failed to create barrier pipe");
 
+    let (tcsetpgrp_sync_rx, tcsetpgrp_sync_tx) = tcsetpgrp_sync
+        .then(|| expect_no_panic(ipc_barrier::barrier(), "failed to create barrier pipe"))
+        .unzip();
+
     // SAFETY: We only run async-signal-safe functions inside the child process.
     (
         unsafe {
             expect_no_panic(
-                unsafe_fork!([pgid_sync_rx => pgid_sync_tx] child),
+                unsafe_fork!([
+                    pgid_sync_rx => pgid_sync_tx,
+                    tcsetpgrp_sync_tx => tcsetpgrp_sync_rx,
+                ] child),
                 "failed to fork",
             )
         },
         pgid_sync_rx,
+        tcsetpgrp_sync_tx,
     )
 }
