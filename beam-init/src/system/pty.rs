@@ -61,8 +61,6 @@ impl Pty {
         // - this ioctl is safe to call (and is being fed the correct file descriptor)
         // - only if the fd is opened correctly is it passed to from_raw_fd
         let client = unsafe {
-            // NOTE: Opening terminal device makes that the controlling terminal for this session;
-            // so by not passing O_NOCTTY we can avoid the TIOCSCTTY ioctl
             let fd = cerr(libc::ioctl(master.as_raw_fd(), TIOCGPTPEER, flags))?;
             OwnedFd::from_raw_fd(fd)
         };
