@@ -465,7 +465,7 @@ fn main() {
 
 /// Attach to the given service
 fn attach(client: Client, name: String) {
-    let Some(pty) = get_pty_from_store(&name) else {
+    let Some((_pty_lock, pty)) = get_pty_from_store(&name) else {
         let service = client
             .show_service(&name)
             .unwrap_or_else(show_error_and_exit);
@@ -504,7 +504,7 @@ fn attach(client: Client, name: String) {
 }
 
 /// Retrieve a file descriptor over the dedicated socket
-fn get_pty_from_store(name: &str) -> Option<std::os::fd::OwnedFd> {
+fn get_pty_from_store(name: &str) -> Option<(impl Sized, std::os::fd::OwnedFd)> {
     use std::io::Write;
     use std::os::unix::net::UnixStream;
 
@@ -514,7 +514,7 @@ fn get_pty_from_store(name: &str) -> Option<std::os::fd::OwnedFd> {
     socket.write_all(&[name.len().try_into().unwrap()]).unwrap();
     socket.write_all(name.as_bytes()).unwrap();
     let (_len, fd) = socket_recv_fd(&socket, &mut [0]).unwrap();
-    fd
+    fd.map(|fd| (socket, fd))
 }
 
 /// Checks whether all the values indexed by selector have the indicated values
