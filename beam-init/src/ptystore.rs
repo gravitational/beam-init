@@ -2,7 +2,7 @@ use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
 
-use tokio::io::{AsyncReadExt, Interest};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
 use tokio::net::{UnixListener, UnixStream};
 
 use beam_init::system::unix_socket::socket_send_fd;
@@ -85,20 +85,35 @@ async fn handle_connection(mut stream: UnixStream, tx_event: mpsc::Sender<Event>
         .await
         .expect("main task crashed");
 
-    let pty = match res_rx.await {
+    let pty = match res_rx.await.expect("main task crashed") {
         Ok(pty) => pty,
-        Err(_) => {
-            // An error happened, already reported by the main task
+        Err(err) => {
+            if let Err(err) = stream.write_all(&(err.len() as u32).to_le_bytes()).await {
+                eprintln!("Failed to write error to client: {err}");
+                return;
+            };
+            if let Err(err) = stream.write_all(err.as_bytes()).await {
+                eprintln!("Failed to write error to client: {err}");
+                return;
+            };
             return;
         }
     };
 
+    let Some(_lock) = pty.try_lock() else {
+        return;
+    };
+
     let res = stream
         .async_io(Interest::WRITABLE, || {
-            socket_send_fd(&stream, &[0], pty.as_fd())
+            socket_send_fd(&stream, &[0, 0, 0, 0], pty.as_fd())
         })
         .await;
     if let Err(err) = res {
         eprintln!("Failed to send fd to client: {err}");
     }
+
+    // Block until the unix socket is closed (or it is written to in violation of the api contract)
+    // to ensure the pty mutex guard doesn't get dropped until beamctl stops.
+    let _ = stream.read(&mut [0]).await;
 }

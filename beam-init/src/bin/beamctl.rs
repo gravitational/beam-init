@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::process;
 use std::time::Duration;
 
@@ -455,7 +456,7 @@ fn main() {
         }
         #[cfg(testing)]
         Command::TestingGetPtyFromStore { name } => {
-            if get_pty_from_store(&name).is_none() {
+            if get_pty_from_store(&name).is_err() {
                 eprintln!("pty not found in store");
                 process::exit(1);
             }
@@ -465,20 +466,11 @@ fn main() {
 
 /// Attach to the given service
 fn attach(client: Client, name: String) {
-    let Some(pty) = get_pty_from_store(&name) else {
-        let service = client
-            .show_service(&name)
-            .unwrap_or_else(show_error_and_exit);
-        match service.status {
-            beam_init_api::ServiceStatus::Running { pty: None, .. }
-            | beam_init_api::ServiceStatus::Frozen { pty: None, .. } => {
-                println!("service {name} does not have a pty attached");
-                return;
-            }
-            _ => {
-                println!("could not attach to {name} ({})", service.status);
-                return;
-            }
+    let (_pty_lock, pty) = match get_pty_from_store(&name) {
+        Ok((pty_lock, pty)) => (pty_lock, pty),
+        Err(err) => {
+            println!("{err}");
+            return;
         }
     };
 
@@ -504,7 +496,7 @@ fn attach(client: Client, name: String) {
 }
 
 /// Retrieve a file descriptor over the dedicated socket
-fn get_pty_from_store(name: &str) -> Option<std::os::fd::OwnedFd> {
+fn get_pty_from_store(name: &str) -> Result<(impl Sized, std::os::fd::OwnedFd), String> {
     use std::io::Write;
     use std::os::unix::net::UnixStream;
 
@@ -513,8 +505,18 @@ fn get_pty_from_store(name: &str) -> Option<std::os::fd::OwnedFd> {
     let mut socket = UnixStream::connect(beam_init_api::PTY_SOCKET_PATH).unwrap();
     socket.write_all(&[name.len().try_into().unwrap()]).unwrap();
     socket.write_all(name.as_bytes()).unwrap();
-    let (_len, fd) = socket_recv_fd(&socket, &mut [0]).unwrap();
-    fd
+
+    let mut err_len = [0, 0, 0, 0];
+    let (_len, fd) = socket_recv_fd(&socket, &mut err_len).unwrap();
+    let err_len = u32::from_le_bytes(err_len);
+
+    if err_len != 0 {
+        let mut err = vec![0; err_len as usize];
+        socket.read_exact(&mut err).unwrap();
+        Err(String::from_utf8(err).unwrap())
+    } else {
+        Ok((socket, fd.unwrap()))
+    }
 }
 
 /// Checks whether all the values indexed by selector have the indicated values
