@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::{io, mem};
 
-use axum::response::{IntoResponse, Response};
+use axum::response::IntoResponse;
 use futures_core::Stream;
 use libc::{SIGCHLD, SIGCONT, SIGINT, SIGKILL, SIGSTOP, SIGTERM, WNOHANG, pid_t, signalfd_siginfo};
 use reqwest::{StatusCode, redirect};
@@ -201,71 +201,93 @@ impl ServiceProcess {
 
 #[derive(Debug)]
 pub enum ServiceError {
-    NoPty { name: String },
-    ServiceNotFound { name: String },
-    ServiceExists { name: String },
-    SpawnFailed { cmd: String, err: String },
+    NoPty {
+        name: String,
+    },
+    ServiceNotFound {
+        name: String,
+    },
+    ServiceExists {
+        name: String,
+    },
+    ServiceNotRunning {
+        name: String,
+        status: beam_init_api::ServiceStatus,
+    },
+    SpawnFailed {
+        cmd: String,
+        err: String,
+    },
     InvalidCredentials,
-    InvalidRequest { err: String },
-    BuildEnvironment { err: String },
+    InvalidRequest {
+        err: String,
+    },
+    BuildEnvironment {
+        err: String,
+    },
     BootstrapIsProtected,
     ServicePrunedWhileWaiting,
-    ObservationLagged { skipped: u64 },
+    ObservationLagged {
+        skipped: u64,
+    },
     ShuttingDown,
 }
 
 // FIXME serialize as json and deserialize and format error message inside the beamctl process?
-impl IntoResponse for ServiceError {
-    fn into_response(self) -> Response {
+impl ServiceError {
+    pub(crate) fn into_parts(self) -> (StatusCode, String) {
         match self {
-            ServiceError::NoPty { name } => {
-                (StatusCode::NOT_FOUND, format!("Service {name} has no PTY")).into_response()
-            }
+            ServiceError::NoPty { name } => (
+                StatusCode::NOT_FOUND,
+                format!("Service {name} does not have a pty attached"),
+            ),
             ServiceError::ServiceNotFound { name } => (
                 StatusCode::NOT_FOUND,
                 format!("Service {name} was not found"),
-            )
-                .into_response(),
+            ),
+            ServiceError::ServiceNotRunning { name, status } => (
+                StatusCode::GONE,
+                format!("Service {name} is not running ({status})"),
+            ),
             ServiceError::ServiceExists { name } => (
                 StatusCode::CONFLICT,
                 format!("Service named `{name}` already exists"),
-            )
-                .into_response(),
+            ),
             ServiceError::SpawnFailed { cmd, err } => (
                 StatusCode::BAD_REQUEST,
                 format!("Failed to spawn {cmd}: {err}"),
-            )
-                .into_response(),
+            ),
             ServiceError::InvalidCredentials => (
                 StatusCode::UNAUTHORIZED,
-                "Service owned by a different user",
-            )
-                .into_response(),
-            ServiceError::InvalidRequest { err } => (StatusCode::BAD_REQUEST, err).into_response(),
-            ServiceError::BuildEnvironment { err } => {
-                (StatusCode::INTERNAL_SERVER_ERROR, err).into_response()
-            }
+                "Service owned by a different user".to_owned(),
+            ),
+            ServiceError::InvalidRequest { err } => (StatusCode::BAD_REQUEST, err),
+            ServiceError::BuildEnvironment { err } => (StatusCode::INTERNAL_SERVER_ERROR, err),
             ServiceError::BootstrapIsProtected => (
                 StatusCode::FORBIDDEN,
-                "The \"bootstrap\" service cannot be modified",
-            )
-                .into_response(),
+                "The \"bootstrap\" service cannot be modified".to_owned(),
+            ),
             ServiceError::ServicePrunedWhileWaiting => (
                 StatusCode::GONE,
-                "Service was pruned before condition was met",
-            )
-                .into_response(),
-            ServiceError::ObservationLagged{ skipped }=> (
+                "Service was pruned before condition was met".to_owned(),
+            ),
+            ServiceError::ObservationLagged { skipped } => (
                 StatusCode::CONFLICT,
-                format!("Unable to determine if requested state occurred: missed {skipped} service status updates"),
-            )
-                .into_response(),
+                format!(
+                    "Unable to determine if requested state occurred: missed {skipped} service status updates"
+                ),
+            ),
             ServiceError::ShuttingDown => (
                 StatusCode::SERVICE_UNAVAILABLE,
-                "beam-init is shutting down",
-            )
-                .into_response(),
+                "beam-init is shutting down".to_owned(),
+            ),
         }
+    }
+}
+
+impl IntoResponse for ServiceError {
+    fn into_response(self) -> axum::response::Response {
+        self.into_parts().into_response()
     }
 }
 
@@ -801,7 +823,10 @@ impl ServiceManager {
             ServiceStatus::Stopped
             | ServiceStatus::Stopping { .. }
             | ServiceStatus::Exited(_)
-            | ServiceStatus::Error(_) => Err(ServiceError::NoPty { name }),
+            | ServiceStatus::Error(_) => Err(ServiceError::ServiceNotRunning {
+                name,
+                status: beam_init_api::ServiceStatus::from(&service.state.status),
+            }),
 
             ServiceStatus::Dummy => unreachable!(),
         }

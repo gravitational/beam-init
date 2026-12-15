@@ -46,7 +46,7 @@ enum Event {
     },
     GetPty {
         name: String,
-        tx: oneshot::Sender<Arc<Pty>>,
+        tx: oneshot::Sender<Result<Arc<Pty>, String>>,
         credentials: Credentials,
     },
     Signal(signalfd_siginfo),
@@ -148,12 +148,10 @@ async fn main() {
                 credentials,
             } => match service_manager.get_pty(credentials, name) {
                 Ok(res) => {
-                    let _ = tx.send(res);
+                    let _ = tx.send(Ok(res));
                 }
                 Err(err) => {
-                    if *DEBUG_LOGS {
-                        eprintln!("failed to get pty: {err:?}");
-                    }
+                    let _ = tx.send(Err(err.into_parts().1));
                 }
             },
             Event::ProbeFailed { name } => {
