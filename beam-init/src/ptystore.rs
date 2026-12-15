@@ -93,6 +93,10 @@ async fn handle_connection(mut stream: UnixStream, tx_event: mpsc::Sender<Event>
         }
     };
 
+    let Some(_lock) = pty.try_lock() else {
+        return;
+    };
+
     let res = stream
         .async_io(Interest::WRITABLE, || {
             socket_send_fd(&stream, &[0], pty.as_fd())
@@ -101,4 +105,8 @@ async fn handle_connection(mut stream: UnixStream, tx_event: mpsc::Sender<Event>
     if let Err(err) = res {
         eprintln!("Failed to send fd to client: {err}");
     }
+
+    // Block until the unix socket is closed (or it is written to in violation of the api contract)
+    // to ensure the pty mutex guard doesn't get dropped until beamctl stops.
+    let _ = stream.read(&mut [0]).await;
 }
