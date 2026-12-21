@@ -30,7 +30,7 @@ use crate::{DEBUG_LOGS, Event};
 use beam_init::BOOTSTRAP_NAME;
 use beam_init::system::pty::Pty;
 use beam_init::system::{kill_process_group, waitpid};
-use beam_init_api::Probe;
+use beam_init_api::{Probe, RestartPolicy};
 
 pub(crate) struct ServiceManager {
     old_sigmask: OldSigmask,
@@ -91,6 +91,7 @@ pub(crate) struct ServiceConfig {
     pub(crate) args: Vec<String>,
     pub(crate) env: BTreeMap<OsString, OsString>,
     pub(crate) labels: BTreeMap<String, String>,
+    pub(crate) restart_policy: RestartPolicy,
     pub(crate) liveness: Option<Probe>,
     pub(crate) pty: bool,
     pub(crate) credentials: Credentials,
@@ -1080,6 +1081,7 @@ mod tests {
             args: vec![],
             env: BTreeMap::default(),
             labels: BTreeMap::default(),
+            restart_policy: Default::default(),
             liveness: None,
             pty: false,
             credentials: Credentials::root(),
