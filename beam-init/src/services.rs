@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::ffi::{OsString, c_int};
 use std::num::NonZeroUsize;
-use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::pin::pin;
@@ -155,13 +154,13 @@ pub(crate) enum ServiceStatus {
     /// The service is currently running.
     Running {
         process: ServiceProcess,
-        pty: Option<Pty>,
+        pty: Option<Arc<Pty>>,
     },
 
     /// The service is frozen (using SIGSTOP) but can be thawed (SIGCONT).
     Frozen {
         process: ServiceProcess,
-        pty: Option<Pty>,
+        pty: Option<Arc<Pty>>,
     },
 
     /// The service has been requested to terminate and is in the process of shutting down.
@@ -213,7 +212,6 @@ pub enum ServiceError {
     ServicePrunedWhileWaiting,
     ObservationLagged { skipped: u64 },
     ShuttingDown,
-    TooManyOpenFiles,
 }
 
 // FIXME serialize as json and deserialize and format error message inside the beamctl process?
@@ -267,9 +265,6 @@ impl IntoResponse for ServiceError {
                 "beam-init is shutting down",
             )
                 .into_response(),
-            ServiceError::TooManyOpenFiles => {
-                (StatusCode::INTERNAL_SERVER_ERROR, "Too many open files").into_response()
-            }
         }
     }
 }
@@ -527,12 +522,12 @@ impl ServiceManager {
             StartReason::Automatic => service.state.automatic_restart_attempts.saturating_add(1),
         };
 
-        let mut pty = service
+        let (pty, pty_client) = service
             .config
             .pty
-            .then(Pty::new)
+            .then(|| Pty::new(service.config.credentials.uid))
             .transpose()
-            .map_err(|err| {
+            .map_err(|err: io::Error| {
                 let err_str = err.to_string();
                 println!("[{name}] Failed to create a pty: {err_str}");
                 service.set_status(ServiceStatus::Error(err));
@@ -540,7 +535,8 @@ impl ServiceManager {
                     cmd: service.config.cmd.clone(),
                     err: err_str,
                 }
-            })?;
+            })?
+            .unzip();
 
         let log_writer = service
             .state
@@ -548,14 +544,12 @@ impl ServiceManager {
             .new_writer()
             .expect("failed to create log writer");
 
-        let pty_client = pty.as_mut().map(|terminal| {
+        if let Some(pty) = &pty {
             add_single_log_message(
                 &service.state.logs,
-                format!("[process connected to pty: {}]", terminal.path.display()),
+                format!("[process connected to pty: {}]", pty.path.display()),
             );
-
-            terminal.client()
-        });
+        }
 
         match spawn_service(old_sigmask, &service.config, log_writer, pty_client) {
             Ok((child_pid, cmd_tx)) => {
@@ -564,7 +558,7 @@ impl ServiceManager {
                         main_pid: child_pid,
                         cmd_tx,
                     },
-                    pty,
+                    pty: pty.map(Arc::new),
                 });
                 service.spawn_liveness_probe(name.to_owned(), tx_event);
                 Ok(())
@@ -789,18 +783,16 @@ impl ServiceManager {
             .map(|(name, service)| (name, &service.state.status))
     }
 
-    pub fn get_pty(&self, credentials: Credentials, name: String) -> Result<OwnedFd, ServiceError> {
+    pub fn get_pty(
+        &self,
+        credentials: Credentials,
+        name: String,
+    ) -> Result<Arc<Pty>, ServiceError> {
         let service = self.get_service(credentials, &name)?;
         match &service.state.status {
             ServiceStatus::Running { pty, .. } | ServiceStatus::Frozen { pty, .. } => {
                 if let Some(pty) = pty {
-                    match pty.master.try_clone() {
-                        Ok(fd) => Ok(fd),
-                        Err(err) if err.raw_os_error() == Some(libc::EMFILE) => {
-                            Err(ServiceError::TooManyOpenFiles)
-                        }
-                        Err(err) => panic!("Failed to dup PTY fd: {err}"),
-                    }
+                    Ok(Arc::clone(pty))
                 } else {
                     Err(ServiceError::NoPty { name })
                 }

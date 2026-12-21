@@ -104,7 +104,7 @@ pub(crate) fn spawn_service(
     old_sigmask: OldSigmask,
     config: &ServiceConfig,
     log_writer: OwnedFd,
-    pty: Option<PtyClient<'_>>,
+    pty: Option<PtyClient>,
 ) -> io::Result<(pid_t, Option<MonitorCommandSender>)> {
     let cmd = CString::new(config.cmd.clone())?;
 
@@ -164,7 +164,7 @@ pub(crate) fn spawn_service(
 
         if let Some(pty) = pty {
             let pty_fd = expect_no_panic(
-                pty.make_tty(config.credentials.uid),
+                pty.make_ctty(),
                 "could not make the pty the controlling terminal",
             );
 
