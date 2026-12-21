@@ -85,8 +85,8 @@ async fn handle_connection(mut stream: UnixStream, tx_event: mpsc::Sender<Event>
         .await
         .expect("main task crashed");
 
-    let fd = match res_rx.await {
-        Ok(fd) => fd,
+    let pty = match res_rx.await {
+        Ok(pty) => pty,
         Err(_) => {
             // An error happened, already reported by the main task
             return;
@@ -95,7 +95,7 @@ async fn handle_connection(mut stream: UnixStream, tx_event: mpsc::Sender<Event>
 
     let res = stream
         .async_io(Interest::WRITABLE, || {
-            socket_send_fd(&stream, &[0], fd.as_fd())
+            socket_send_fd(&stream, &[0], pty.as_fd())
         })
         .await;
     if let Err(err) = res {

@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::ffi::{OsString, c_int};
 use std::num::NonZeroUsize;
-use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::pin::pin;
@@ -159,7 +158,7 @@ pub(crate) struct ServiceState {
     pub(crate) logs: Logs,
     /// PTY master kept after the service exits so a late attach can still read
     /// output that was written before the process was reaped.
-    pub(crate) retained_pty: Option<Pty>,
+    pub(crate) retained_pty: Option<Arc<Pty>>,
     pub(crate) automatic_restart_attempts: u32,
     pub(crate) liveness_probe: Option<AbortHandle>,
     service_status_publisher: ServiceStatusPublisher,
@@ -173,13 +172,13 @@ pub(crate) enum ServiceStatus {
     /// The service is currently running.
     Running {
         process: ServiceProcess,
-        pty: Option<Pty>,
+        pty: Option<Arc<Pty>>,
     },
 
     /// The service is frozen (using SIGSTOP) but can be thawed (SIGCONT).
     Frozen {
         process: ServiceProcess,
-        pty: Option<Pty>,
+        pty: Option<Arc<Pty>>,
     },
 
     /// The service has been requested to terminate and is in the process of shutting down.
@@ -203,15 +202,15 @@ pub(crate) enum ServiceStatus {
 #[derive(Debug)]
 pub(crate) struct ServiceProcess {
     pub(crate) main_pid: pid_t,
-    monitor_tx: Option<MonitorCommandSender>,
+    cmd_tx: Option<MonitorCommandSender>,
 }
 
 impl ServiceProcess {
     fn send_signal(&mut self, signal: c_int) {
-        if let Some(monitor_tx) = &mut self.monitor_tx {
-            monitor_tx
+        if let Some(cmd_tx) = &mut self.cmd_tx {
+            cmd_tx
                 .signal(signal)
-                .expect("failed to send command on monitor pipe");
+                .expect("failed to send command on monitor cmd pipe");
         } else {
             kill_process_group(self.main_pid, signal).expect("process to exist");
         }
@@ -231,7 +230,6 @@ pub enum ServiceError {
     ServicePrunedWhileWaiting,
     ObservationLagged { skipped: u64 },
     ShuttingDown,
-    TooManyOpenFiles,
 }
 
 // FIXME serialize as json and deserialize and format error message inside the beamctl process?
@@ -285,9 +283,6 @@ impl IntoResponse for ServiceError {
                 "beam-init is shutting down",
             )
                 .into_response(),
-            ServiceError::TooManyOpenFiles => {
-                (StatusCode::INTERNAL_SERVER_ERROR, "Too many open files").into_response()
-            }
         }
     }
 }
@@ -546,12 +541,12 @@ impl ServiceManager {
             StartReason::Automatic => service.state.automatic_restart_attempts.saturating_add(1),
         };
 
-        let mut pty = service
+        let (pty, pty_client) = service
             .config
             .pty
-            .then(Pty::new)
+            .then(|| Pty::new(service.config.credentials.uid))
             .transpose()
-            .map_err(|err| {
+            .map_err(|err: io::Error| {
                 let err_str = err.to_string();
                 println!("[{name}] Failed to create a pty: {err_str}");
                 service.set_status(ServiceStatus::Error(err));
@@ -559,7 +554,8 @@ impl ServiceManager {
                     cmd: service.config.cmd.clone(),
                     err: err_str,
                 }
-            })?;
+            })?
+            .unzip();
 
         let log_writer = service
             .state
@@ -567,23 +563,21 @@ impl ServiceManager {
             .new_writer()
             .expect("failed to create log writer");
 
-        let pty_client = pty.as_mut().map(|terminal| {
+        if let Some(pty) = &pty {
             add_single_log_message(
                 &service.state.logs,
-                format!("[process connected to pty: {}]", terminal.path.display()),
+                format!("[process connected to pty: {}]", pty.path.display()),
             );
-
-            terminal.client()
-        });
+        }
 
         match spawn_service(old_sigmask, &service.config, log_writer, pty_client) {
-            Ok((child_pid, monitor_tx)) => {
+            Ok((child_pid, cmd_tx)) => {
                 service.set_status(ServiceStatus::Running {
                     process: ServiceProcess {
                         main_pid: child_pid,
-                        monitor_tx,
+                        cmd_tx,
                     },
-                    pty,
+                    pty: pty.map(Arc::new),
                 });
                 service.spawn_liveness_probe(name.to_owned(), tx_event);
                 Ok(())
@@ -748,8 +742,8 @@ impl ServiceManager {
                                 command: Command::ForceKillService {
                                     name: name.clone(),
                                     token: spawn_token,
+                                    reply: tx,
                                 },
-                                tx,
                                 credentials,
                             })
                             .await
@@ -808,7 +802,11 @@ impl ServiceManager {
             .map(|(name, service)| (name, &service.state.status))
     }
 
-    pub fn get_pty(&self, credentials: Credentials, name: String) -> Result<OwnedFd, ServiceError> {
+    pub fn get_pty(
+        &self,
+        credentials: Credentials,
+        name: String,
+    ) -> Result<Arc<Pty>, ServiceError> {
         let service = self.get_service(credentials, &name)?;
         let pty = match &service.state.status {
             ServiceStatus::Running { pty, .. } | ServiceStatus::Frozen { pty, .. } => pty.as_ref(),
@@ -819,16 +817,7 @@ impl ServiceManager {
             ServiceStatus::Dummy => unreachable!(),
         };
 
-        let Some(pty) = pty else {
-            return Err(ServiceError::NoPty { name });
-        };
-        match pty.master.try_clone() {
-            Ok(fd) => Ok(fd),
-            Err(err) if err.raw_os_error() == Some(libc::EMFILE) => {
-                Err(ServiceError::TooManyOpenFiles)
-            }
-            Err(err) => panic!("Failed to dup PTY fd: {err}"),
-        }
+        pty.map(Arc::clone).ok_or(ServiceError::NoPty { name })
     }
 
     pub fn notify_pty_attached(
@@ -841,10 +830,10 @@ impl ServiceManager {
         match &mut service.state.status {
             ServiceStatus::Running { process, pty: _ }
             | ServiceStatus::Frozen { process, pty: _ } => {
-                if let Some(monitor_tx) = &mut process.monitor_tx {
-                    monitor_tx
+                if let Some(cmd_tx) = &mut process.cmd_tx {
+                    cmd_tx
                         .foreground()
-                        .expect("failed to send command on monitor pipe");
+                        .expect("failed to send command on monitor cmd pipe");
                 }
             }
 
@@ -871,10 +860,10 @@ impl ServiceManager {
         match &mut service.state.status {
             ServiceStatus::Running { process, pty: _ }
             | ServiceStatus::Frozen { process, pty: _ } => {
-                if let Some(monitor_tx) = &mut process.monitor_tx {
-                    monitor_tx
+                if let Some(cmd_tx) = &mut process.cmd_tx {
+                    cmd_tx
                         .background()
-                        .expect("failed to send command on monitor pipe");
+                        .expect("failed to send command on monitor cmd pipe");
                 }
             }
 
@@ -1168,18 +1157,15 @@ mod tests {
         Ok(())
     }
 
-    fn open_pty_slave(pty: &Pty) -> std::fs::File {
-        use std::os::fd::AsRawFd;
-        let unlocked: libc::c_int = 0;
-        // SAFETY: TIOCSPTLCK unlocks this pty master. The pointer is a valid c_int.
-        let rc = unsafe { libc::ioctl(pty.master.as_raw_fd(), libc::TIOCSPTLCK, &unlocked) };
-        assert_eq!(rc, 0, "unlockpt: {}", std::io::Error::last_os_error());
-
-        std::fs::OpenOptions::new()
+    fn open_pty() -> (Pty, std::fs::File) {
+        // SAFETY: getuid is always safe to call.
+        let (pty, _client) = Pty::new(unsafe { libc::getuid() }).expect("pty");
+        let slave = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(&pty.path)
-            .expect("open slave")
+            .expect("open slave");
+        (pty, slave)
     }
 
     #[test]
@@ -1188,8 +1174,7 @@ mod tests {
         use std::os::fd::AsRawFd;
         use std::time::{Duration, Instant};
 
-        let pty = Pty::new().expect("pty");
-        let slave = open_pty_slave(&pty);
+        let (pty, slave) = open_pty();
         let slave_fd = slave.as_raw_fd();
 
         // SAFETY: the child only writes to the slave and _exit, both async-signal-safe.
@@ -1255,9 +1240,9 @@ mod tests {
                     status: ServiceStatus::Running {
                         process: ServiceProcess {
                             main_pid: pid,
-                            monitor_tx: None,
+                            cmd_tx: None,
                         },
-                        pty: Some(pty),
+                        pty: Some(Arc::new(pty)),
                     },
                     logs: Logs::new(
                         NonZeroUsize::new(8).unwrap(),
@@ -1286,10 +1271,11 @@ mod tests {
             other => panic!("expected Exited after SIGCHLD, got {other:?}"),
         }
 
-        let fd = manager
+        let pty = manager
             .get_pty(Credentials::root(), "fast".to_owned())
             .expect("pty master must stay readable after the service exits");
-        beam_init::system::set_nonblocking(&fd).expect("set nonblocking PTY master");
+        beam_init::system::set_nonblocking(&*pty).expect("set nonblocking PTY master");
+        let fd = pty.master.try_clone().expect("dup PTY master");
         let mut file = std::fs::File::from(fd);
         let mut output = Vec::new();
         let mut buf = [0u8; 256];
@@ -1333,17 +1319,22 @@ mod tests {
                     labels: BTreeMap::new(),
                     liveness: None,
                     pty: true,
-                    credentials: Credentials::root(),
+                    // SAFETY: getuid and getgid are always safe to call.
+                    credentials: unsafe {
+                        Credentials {
+                            uid: libc::getuid(),
+                            gid: libc::getgid(),
+                        }
+                    },
                     graceful_termination_period: 5,
                 },
             )
             .unwrap();
 
         for intent in [AfterStop::Restart(StartReason::User), AfterStop::Prune] {
-            let pty = Pty::new().expect("pty");
-            let slave = open_pty_slave(&pty);
+            let (pty, slave) = open_pty();
             let service = manager.services.get_mut("fast").unwrap();
-            service.state.retained_pty = Some(pty);
+            service.state.retained_pty = Some(Arc::new(pty));
             service.set_status(ServiceStatus::Exited(ExitStatus::from_raw(0)));
             // Reject the restart before fork so the test needs no child or privileged setup.
             service.config.cmd = "\0".to_owned();
