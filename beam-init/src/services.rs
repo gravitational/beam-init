@@ -345,8 +345,25 @@ impl ServiceManager {
                         ServiceStatus::Running { ref process, .. }
                         | ServiceStatus::Frozen { ref process, .. } => {
                             if process.main_pid == pid {
-                                service.set_status(ServiceStatus::Exited(status));
-                                service.abort_liveness_probe();
+                                let restart = match service.config.restart_policy {
+                                    RestartPolicy::Never => false,
+                                    RestartPolicy::Always => true,
+                                    RestartPolicy::OnError => !status.success(),
+                                };
+                                if restart {
+                                    let name = name.clone();
+                                    let credentials = service.config.credentials;
+                                    // start_service will set the service status to Error when an error occurs.
+                                    // There is nothing else we can do with an error here, so ignore it.
+                                    let _ = self.start_service(
+                                        credentials,
+                                        &name,
+                                        StartReason::Automatic,
+                                    );
+                                } else {
+                                    service.set_status(ServiceStatus::Exited(status));
+                                    service.abort_liveness_probe();
+                                }
                                 break;
                             }
                         }
