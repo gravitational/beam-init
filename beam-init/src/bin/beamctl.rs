@@ -7,7 +7,7 @@ use clap_complete::{Shell, generate};
 
 use beam_init::system::getrandom;
 use beam_init::{BOOTSTRAP_NAME, sanitize};
-use beam_init_api::{Probe, ServiceStatusKind};
+use beam_init_api::ServiceStatusKind;
 use beam_init_client::blocking::Client;
 
 const VERSION: &str = match option_env!("BEAM_VERSION") {
@@ -64,6 +64,9 @@ enum Command {
         /// The command followed by its arguments to be started by beam-init
         #[arg(trailing_var_arg = true, index = 1, required = true, num_args = 1.., value_hint = clap::ValueHint::CommandWithArguments)]
         command: Vec<String>,
+
+        #[arg(long)]
+        restart_policy: Option<RestartPolicy>,
 
         #[command(flatten)]
         liveness: Option<LivenessProbe>,
@@ -190,6 +193,17 @@ enum Command {
 /// A key-value pair.
 type Label = (String, String);
 
+/// The restart policy for a service
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum RestartPolicy {
+    /// Service restarts any time it exits
+    Always,
+    /// Service restarts only on non-zero exit codes
+    OnError,
+    /// Service never restarts
+    Never,
+}
+
 // Defaults are from https://github.com/kubernetes/kubernetes/blob/master/pkg/apis/core/v1/defaults.go.
 //
 // The fields are optional, and only when the port is specified are the other fields accepted.
@@ -228,7 +242,17 @@ struct LivenessProbe {
     failure_threshold: usize,
 }
 
-impl From<LivenessProbe> for Probe {
+impl From<RestartPolicy> for beam_init_api::RestartPolicy {
+    fn from(value: RestartPolicy) -> Self {
+        match value {
+            RestartPolicy::Always => Self::Always,
+            RestartPolicy::OnError => Self::OnError,
+            RestartPolicy::Never => Self::Never,
+        }
+    }
+}
+
+impl From<LivenessProbe> for beam_init_api::Probe {
     fn from(value: LivenessProbe) -> Self {
         let LivenessProbe {
             port,
@@ -239,7 +263,7 @@ impl From<LivenessProbe> for Probe {
             failure_threshold,
         } = value;
 
-        Probe {
+        Self {
             port,
             path,
             max_retries,
@@ -298,6 +322,7 @@ fn main() {
             name,
             labels,
             command,
+            restart_policy,
             liveness,
             pty,
             env,
@@ -313,6 +338,7 @@ fn main() {
                         cmd: command[0].clone(),
                         args: command[1..].to_owned(),
                         env,
+                        restart_policy: restart_policy.map(Into::into).unwrap_or_default(),
                         liveness: liveness.map(Into::into),
                         pty,
                         labels,

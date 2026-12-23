@@ -30,7 +30,7 @@ use crate::{DEBUG_LOGS, Event};
 use beam_init::BOOTSTRAP_NAME;
 use beam_init::system::pty::Pty;
 use beam_init::system::{kill_process_group, waitpid};
-use beam_init_api::Probe;
+use beam_init_api::{Probe, RestartPolicy};
 
 pub(crate) struct ServiceManager {
     old_sigmask: OldSigmask,
@@ -91,6 +91,7 @@ pub(crate) struct ServiceConfig {
     pub(crate) args: Vec<String>,
     pub(crate) env: BTreeMap<OsString, OsString>,
     pub(crate) labels: BTreeMap<String, String>,
+    pub(crate) restart_policy: RestartPolicy,
     pub(crate) liveness: Option<Probe>,
     pub(crate) pty: bool,
     pub(crate) credentials: Credentials,
@@ -344,8 +345,25 @@ impl ServiceManager {
                         ServiceStatus::Running { ref process, .. }
                         | ServiceStatus::Frozen { ref process, .. } => {
                             if process.main_pid == pid {
-                                service.set_status(ServiceStatus::Exited(status));
-                                service.abort_liveness_probe();
+                                let restart = match service.config.restart_policy {
+                                    RestartPolicy::Never => false,
+                                    RestartPolicy::Always => true,
+                                    RestartPolicy::OnError => !status.success(),
+                                };
+                                if restart {
+                                    let name = name.clone();
+                                    let credentials = service.config.credentials;
+                                    // start_service will set the service status to Error when an error occurs.
+                                    // There is nothing else we can do with an error here, so ignore it.
+                                    let _ = self.start_service(
+                                        credentials,
+                                        &name,
+                                        StartReason::Automatic,
+                                    );
+                                } else {
+                                    service.set_status(ServiceStatus::Exited(status));
+                                    service.abort_liveness_probe();
+                                }
                                 break;
                             }
                         }
@@ -1080,6 +1098,7 @@ mod tests {
             args: vec![],
             env: BTreeMap::default(),
             labels: BTreeMap::default(),
+            restart_policy: Default::default(),
             liveness: None,
             pty: false,
             credentials: Credentials::root(),

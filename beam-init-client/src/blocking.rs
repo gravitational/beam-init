@@ -17,7 +17,7 @@ use crate::Error;
 ///
 /// ```no_run
 /// use std::collections::BTreeMap;
-/// use beam_init_api::CreateService;
+/// use beam_init_api::{CreateService, RestartPolicy};
 /// use beam_init_client::blocking::Client;
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -29,6 +29,7 @@ use crate::Error;
 ///         args: vec!["infinity".to_owned()],
 ///         env: BTreeMap::default(),
 ///         labels: [("field".to_string(), "value".to_string())].into(),
+///         restart_policy: RestartPolicy::default(),
 ///         liveness: None,
 ///         pty: false,
 ///         graceful_termination_period: 0,

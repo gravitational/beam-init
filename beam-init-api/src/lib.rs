@@ -31,6 +31,9 @@ pub struct CreateService {
     #[serde(default)]
     pub env: BTreeMap<String, String>,
 
+    /// Restart policy
+    pub restart_policy: RestartPolicy,
+
     /// Optional HTTP liveness probe configuration.
     pub liveness: Option<Probe>,
 
@@ -44,6 +47,18 @@ pub struct CreateService {
     // it will be sent a SIGKILL. If unset, a SIGKILL is sent.
     #[serde(default)]
     pub graceful_termination_period: u32,
+}
+
+/// Configuration for the restart policy
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
+pub enum RestartPolicy {
+    /// Service restarts any time it exits
+    Always,
+    /// Service restarts only on non-zero exit codes
+    OnError,
+    /// Service never restarts
+    #[default]
+    Never,
 }
 
 /// Configuration for an HTTP liveness probe.

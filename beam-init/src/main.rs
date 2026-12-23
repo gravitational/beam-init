@@ -94,6 +94,7 @@ async fn main() {
             cmd,
             args: cli.command,
             env: BTreeMap::new(),
+            restart_policy: Default::default(),
             liveness: None,
             pty: false,
             labels: Default::default(),
