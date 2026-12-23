@@ -1,20 +1,20 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 use std::collections::BTreeMap;
-use std::os::fd::OwnedFd;
 use std::os::unix::process::ExitStatusExt;
 use std::sync::{Arc, LazyLock};
 use std::{env, process};
 
 use clap::Parser;
 use libc::{SIGCHLD, SIGINT, SIGTERM, signalfd_siginfo};
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::oneshot;
 
 use crate::api_impl::Credentials;
 use crate::services::{AfterStop, ServiceManager, ServiceStatus, StartReason};
-use beam_init::BOOTSTRAP_NAME;
 use beam_init::system::exit_with_signal;
 use beam_init::system::pty::Pty;
+use beam_init::{BOOTSTRAP_NAME, MonitorEvent};
 
 mod api_impl;
 mod cli;
@@ -47,7 +47,7 @@ enum Event {
     },
     GetPty {
         name: String,
-        tx: oneshot::Sender<(Arc<Pty>, OwnedFd)>,
+        tx: oneshot::Sender<(Arc<Pty>, UnboundedReceiver<MonitorEvent>)>,
         credentials: Credentials,
     },
     Signal(signalfd_siginfo),

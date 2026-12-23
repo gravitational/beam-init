@@ -10,6 +10,9 @@ use libc::{
     POLLERR, POLLHUP, POLLIN, SIGCHLD, SIGCONT, SIGKILL, SIGTTOU, WNOHANG, WUNTRACED, pid_t, poll,
     pollfd, tcsetpgrp,
 };
+use tokio::io::AsyncReadExt;
+use tokio::net::unix::pipe;
+use tokio::sync::mpsc;
 
 use crate::api_impl::Credentials;
 use crate::services::ServiceConfig;
@@ -84,6 +87,54 @@ impl MonitorCommand {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct MonitorEventChannel {
+    tx_tx: mpsc::UnboundedSender<mpsc::UnboundedSender<MonitorEvent>>,
+}
+
+impl MonitorEventChannel {
+    fn new(mut pipe: pipe::Receiver) -> Self {
+        let (tx_tx, mut rx_tx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut maybe_tx: Option<mpsc::UnboundedSender<MonitorEvent>> = None;
+
+            loop {
+                let mut buf = [0];
+                tokio::select! {
+                    res = pipe.read_exact(&mut buf) => {
+                        match res {
+                            Ok(_) => {}
+                            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return,
+                            Err(e) => panic!("{e}"),
+                        }
+
+                        if let Some(tx) = &maybe_tx {
+                            match tx.send(MonitorEvent::de(buf[0])) {
+                                Ok(()) => {}
+                                Err(_) => maybe_tx = None,
+                            }
+                        }
+                    },
+                    new_tx = rx_tx.recv() => {
+                        let tx: Option<mpsc::UnboundedSender<MonitorEvent>> = new_tx;
+                        let Some(tx) = tx else {
+                            return;
+                        };
+                        maybe_tx = Some(tx);
+                    }
+                }
+            }
+        });
+        Self { tx_tx }
+    }
+
+    pub(crate) fn new_receiver(&self) -> Option<mpsc::UnboundedReceiver<MonitorEvent>> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.tx_tx.send(tx).ok()?;
+        Some(rx)
+    }
+}
+
 fn expect_no_panic<T>(res: io::Result<T>, msg: &'static str) -> T {
     match res {
         Ok(x) => x,
@@ -99,7 +150,7 @@ pub(crate) fn spawn_service(
     config: &ServiceConfig,
     log_writer: OwnedFd,
     pty: Option<PtyClient>,
-) -> io::Result<(pid_t, Option<(MonitorCommandSender, PipeReader)>)> {
+) -> io::Result<(pid_t, Option<(MonitorCommandSender, MonitorEventChannel)>)> {
     let cmd = CString::new(config.cmd.clone())?;
 
     let args = config
@@ -339,7 +390,16 @@ pub(crate) fn spawn_service(
             pid_rx.read_exact(&mut child_pid)?;
             Ok((
                 pid_t::from_ne_bytes(child_pid),
-                has_pty.then(|| (MonitorCommandSender(cmd_tx, cmd_sync_rx), event_rx)),
+                has_pty
+                    .then(|| {
+                        Ok::<_, io::Error>((
+                            MonitorCommandSender(cmd_tx, cmd_sync_rx),
+                            MonitorEventChannel::new(pipe::Receiver::from_owned_fd(
+                                event_rx.into(),
+                            )?),
+                        ))
+                    })
+                    .transpose()?,
             ))
         }
         Ok(()) => Err(io::Error::from_raw_os_error(i32::from_ne_bytes(err))),

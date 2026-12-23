@@ -1,10 +1,9 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::ffi::{OsString, c_int};
-use std::io::{self, PipeReader};
+use std::io;
 use std::mem;
 use std::num::NonZeroUsize;
-use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::pin::pin;
@@ -16,7 +15,7 @@ use axum::response::{IntoResponse, Response};
 use futures_core::Stream;
 use libc::{SIGCHLD, SIGCONT, SIGINT, SIGKILL, SIGSTOP, SIGTERM, WNOHANG, pid_t, signalfd_siginfo};
 use reqwest::{StatusCode, redirect};
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio::task::AbortHandle;
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
@@ -27,11 +26,11 @@ use crate::services::service_status_publisher::{
     ServiceStatusPublisher, ServiceStatusSubscription,
 };
 use crate::signal_stream::OldSigmask;
-use crate::spawn::{MonitorCommandSender, spawn_service};
+use crate::spawn::{MonitorCommandSender, MonitorEventChannel, spawn_service};
 use crate::{DEBUG_LOGS, Event};
-use beam_init::BOOTSTRAP_NAME;
 use beam_init::system::pty::Pty;
 use beam_init::system::{kill_process_group, waitpid};
+use beam_init::{BOOTSTRAP_NAME, MonitorEvent};
 use beam_init_api::Probe;
 
 pub(crate) struct ServiceManager {
@@ -186,7 +185,7 @@ pub(crate) enum ServiceStatus {
 #[derive(Debug)]
 pub(crate) struct ServiceProcess {
     pub(crate) main_pid: pid_t,
-    cmd_and_event: Option<(MonitorCommandSender, PipeReader)>,
+    cmd_and_event: Option<(MonitorCommandSender, MonitorEventChannel)>,
 }
 
 impl ServiceProcess {
@@ -214,7 +213,6 @@ pub enum ServiceError {
     ServicePrunedWhileWaiting,
     ObservationLagged { skipped: u64 },
     ShuttingDown,
-    TooManyOpenFiles,
 }
 
 // FIXME serialize as json and deserialize and format error message inside the beamctl process?
@@ -268,9 +266,6 @@ impl IntoResponse for ServiceError {
                 "beam-init is shutting down",
             )
                 .into_response(),
-            ServiceError::TooManyOpenFiles => {
-                (StatusCode::INTERNAL_SERVER_ERROR, "Too many open files").into_response()
-            }
         }
     }
 }
@@ -793,7 +788,7 @@ impl ServiceManager {
         &self,
         credentials: Credentials,
         name: String,
-    ) -> Result<(Arc<Pty>, OwnedFd), ServiceError> {
+    ) -> Result<(Arc<Pty>, UnboundedReceiver<MonitorEvent>), ServiceError> {
         let service = self.get_service(credentials, &name)?;
         match &service.state.status {
             ServiceStatus::Running { process, pty, .. }
@@ -805,15 +800,10 @@ impl ServiceManager {
                         .as_ref()
                         .expect("event pipe should exist when pty exists")
                         .1
-                        .try_clone()
+                        .new_receiver()
                     {
-                        Ok(event_pipe) => Ok((pty, OwnedFd::from(event_pipe))),
-                        Err(err) if err.raw_os_error() == Some(libc::EMFILE) => {
-                            Err(ServiceError::TooManyOpenFiles)
-                        }
-                        Err(err) => {
-                            panic!("Failed to dup event pipe fd: {err}")
-                        }
+                        Some(event_rx) => Ok((pty, event_rx)),
+                        None => todo!(),
                     }
                 } else {
                     Err(ServiceError::NoPty { name })
