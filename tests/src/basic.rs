@@ -100,6 +100,13 @@ fn api_service_logs() {
 }
 
 #[test]
+fn api_follow_logs_prune() {
+    Image::build("test.Dockerfile")
+        .run("api_follow_logs_prune.py")
+        .wait();
+}
+
+#[test]
 fn api_freeze_thaw_service() {
     Image::build("test.Dockerfile")
         .run("api_freeze_thaw_service.py")

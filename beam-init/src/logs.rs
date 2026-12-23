@@ -2,12 +2,12 @@ use std::collections::VecDeque;
 use std::io;
 use std::num::NonZeroUsize;
 use std::os::fd::OwnedFd;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use futures_core::Stream;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::unix::pipe;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 
 /// A log store with support for multiple async readers and a single pipe writer.
@@ -33,7 +33,13 @@ impl AsyncRingBuffer {
     }
 
     pub async fn push(&self, line: String) {
-        self.entries.lock().await.push(line);
+        self.entries.lock().expect("log buffer poisoned").push(line);
+        self.next_entry.notify_waiters();
+    }
+
+    /// Make readers finish once they have read all remaining entries.
+    fn close(&self) {
+        self.entries.lock().expect("log buffer poisoned").closed = true;
         self.next_entry.notify_waiters();
     }
 }
@@ -90,7 +96,7 @@ impl Logs {
             let mut next_entry_notified = queue.next_entry.notified();
 
             loop {
-                let entry = queue.entries.lock().await.get(&mut reader);
+                let entry = queue.entries.lock().expect("log buffer poisoned").get(&mut reader);
                 // Do not inline the above to ensure the lock is not held over yield points.
                 match entry {
                     RingBufferEntry::Line(line) => {
@@ -102,6 +108,7 @@ impl Logs {
                         continue;
                     }
                     RingBufferEntry::Empty => {},
+                    RingBufferEntry::Closed => break,
                 }
 
                 next_entry_notified.await;
@@ -111,13 +118,20 @@ impl Logs {
     }
 
     pub async fn copy_logs(&self) -> Vec<String> {
-        let entries = &self.queue.entries.lock().await.entries;
+        let entries = &self
+            .queue
+            .entries
+            .lock()
+            .expect("log buffer poisoned")
+            .entries;
         entries.iter().cloned().collect()
     }
 }
 
 impl Drop for Logs {
     fn drop(&mut self) {
+        // Readers keep the buffer alive, so they have to be told that the service is gone.
+        self.queue.close();
         if let Some(handle) = self.abort_handle.take() {
             handle.abort();
         }
@@ -142,6 +156,7 @@ struct RingBuffer {
     entries: VecDeque<String>,
     next_idx: u64,
     capacity: NonZeroUsize,
+    closed: bool,
 }
 
 impl RingBuffer {
@@ -150,6 +165,7 @@ impl RingBuffer {
             entries: VecDeque::new(),
             next_idx: 0,
             capacity,
+            closed: false,
         }
     }
 
@@ -171,7 +187,11 @@ impl RingBuffer {
             //             next_idx
             //             reader
             debug_assert_eq!(reader.0, self.next_idx);
-            RingBufferEntry::Empty
+            if self.closed {
+                RingBufferEntry::Closed
+            } else {
+                RingBufferEntry::Empty
+            }
         } else if reader.0 < first_idx {
             // xxxx <---->
             //   ^         ^
@@ -204,6 +224,9 @@ enum RingBufferEntry {
 
     /// No new entries have been added after the reader position.
     Empty,
+
+    /// All entries have been read and no new entries will be added.
+    Closed,
 }
 
 trait AsyncBufReadSplitExt: Sized {
