@@ -5,9 +5,9 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use beam_init::system::set_nonblocking;
 use beam_init::system::signal_set::SignalSet;
 use beam_init::system::signalfd::SignalFd;
+use beam_init_client::blocking::Client;
 
 mod user_term;
-use beam_init_client::blocking::Client;
 use user_term::UserTerm;
 
 pub(super) fn manage(name: &str, pty: OwnedFd) -> io::Result<()> {

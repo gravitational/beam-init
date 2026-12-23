@@ -1,13 +1,13 @@
 use std::ffi::c_int;
 use std::io;
 
-use beam_init::system::signalfd::SignalFd;
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
 
 use crate::Event;
 use beam_init::system::signal_set::SignalSet;
+use beam_init::system::signalfd::SignalFd;
 
 pub fn init(signals: &[c_int], tx_event: mpsc::Sender<Event>) -> io::Result<OldSigmask> {
     let signal_set = SignalSet::new(signals)?;
