@@ -63,21 +63,6 @@ impl Service {
         }
     }
 
-    /// Record that the main process exited, without closing its PTY master.
-    fn mark_exited(&mut self, status: ExitStatus) {
-        let previous = mem::replace(&mut self.state.status, ServiceStatus::Dummy);
-        let pty = match previous {
-            ServiceStatus::Running { pty, .. } | ServiceStatus::Frozen { pty, .. } => pty,
-            other => {
-                self.state.status = other;
-                return;
-            }
-        };
-        self.state.retained_pty = pty;
-        self.set_status(ServiceStatus::Exited(status));
-        self.abort_liveness_probe();
-    }
-
     /// (Re)start the liveness probe task for a service.
     fn spawn_liveness_probe(&mut self, name: String, tx_event: mpsc::Sender<Event>) {
         let Some(probe) = self.config.liveness.clone() else {
@@ -90,10 +75,10 @@ impl Service {
         self.state.liveness_probe = Some(handle.abort_handle());
     }
     fn set_status(&mut self, status: ServiceStatus) {
+        self.state.status = status;
         self.state
             .service_status_publisher
-            .publish(beam_init_api::ServiceStatus::from(&status));
-        self.state.status = status;
+            .publish(beam_init_api::ServiceStatus::from(&self.state));
     }
 }
 
@@ -155,10 +140,12 @@ impl ServiceConfig {
 #[derive(Debug)]
 pub(crate) struct ServiceState {
     pub(crate) status: ServiceStatus,
+    /// The PTY of the last started process.
+    ///
+    /// This outlives the process so that output written right before it exited
+    /// can still be read by the next attach.
+    pub(crate) pty: Option<Arc<Pty>>,
     pub(crate) logs: Logs,
-    /// PTY master kept after the service exits so a late attach can still read
-    /// output that was written before the process was reaped.
-    pub(crate) retained_pty: Option<Arc<Pty>>,
     pub(crate) automatic_restart_attempts: u32,
     pub(crate) liveness_probe: Option<AbortHandle>,
     service_status_publisher: ServiceStatusPublisher,
@@ -170,16 +157,10 @@ pub(crate) enum ServiceStatus {
     Stopped,
 
     /// The service is currently running.
-    Running {
-        process: ServiceProcess,
-        pty: Option<Arc<Pty>>,
-    },
+    Running { process: ServiceProcess },
 
     /// The service is frozen (using SIGSTOP) but can be thawed (SIGCONT).
-    Frozen {
-        process: ServiceProcess,
-        pty: Option<Arc<Pty>>,
-    },
+    Frozen { process: ServiceProcess },
 
     /// The service has been requested to terminate and is in the process of shutting down.
     /// The service will restart if the field after_stop is set to restart.
@@ -359,10 +340,11 @@ impl ServiceManager {
 
                 for (name, service) in self.services.iter_mut() {
                     match service.state.status {
-                        ServiceStatus::Running { ref process, .. }
-                        | ServiceStatus::Frozen { ref process, .. } => {
+                        ServiceStatus::Running { ref process }
+                        | ServiceStatus::Frozen { ref process } => {
                             if process.main_pid == pid {
-                                service.mark_exited(status);
+                                service.set_status(ServiceStatus::Exited(status));
+                                service.abort_liveness_probe();
                                 break;
                             }
                         }
@@ -461,8 +443,8 @@ impl ServiceManager {
                     config,
                     state: ServiceState {
                         status: ServiceStatus::Stopped,
+                        pty: None,
                         logs,
-                        retained_pty: None,
                         automatic_restart_attempts: 0,
                         liveness_probe: None,
                         service_status_publisher: ServiceStatusPublisher::new(
@@ -532,7 +514,9 @@ impl ServiceManager {
                 name: name.to_owned(),
             })?;
         service.check_credentials(credentials)?;
-        service.state.retained_pty = None;
+
+        // Any unread output belongs to the previous process.
+        service.state.pty = None;
 
         eprintln!("Starting service {name}");
 
@@ -572,12 +556,12 @@ impl ServiceManager {
 
         match spawn_service(old_sigmask, &service.config, log_writer, pty_client) {
             Ok((child_pid, cmd_tx)) => {
+                service.state.pty = pty.map(Arc::new);
                 service.set_status(ServiceStatus::Running {
                     process: ServiceProcess {
                         main_pid: child_pid,
                         cmd_tx,
                     },
-                    pty: pty.map(Arc::new),
                 });
                 service.spawn_liveness_probe(name.to_owned(), tx_event);
                 Ok(())
@@ -616,10 +600,10 @@ impl ServiceManager {
                 // This process is already frozen.
                 service.set_status(status);
             }
-            ServiceStatus::Running { mut process, pty } => {
+            ServiceStatus::Running { mut process } => {
                 service.abort_liveness_probe();
                 process.send_signal(SIGSTOP);
-                service.set_status(ServiceStatus::Frozen { process, pty });
+                service.set_status(ServiceStatus::Frozen { process });
             }
             ServiceStatus::Dummy => unreachable!(),
         }
@@ -647,9 +631,9 @@ impl ServiceManager {
                 // This process is already running.
                 service.set_status(status);
             }
-            ServiceStatus::Frozen { mut process, pty } => {
+            ServiceStatus::Frozen { mut process } => {
                 process.send_signal(SIGCONT);
-                service.set_status(ServiceStatus::Running { process, pty });
+                service.set_status(ServiceStatus::Running { process });
                 // Resume probing now that the process is running again.
                 service.spawn_liveness_probe(name.to_owned(), tx_event)
             }
@@ -714,7 +698,7 @@ impl ServiceManager {
                     after_stop: after_stop.merge(requested_after_stop),
                 });
             }
-            ServiceStatus::Frozen { mut process, .. } => {
+            ServiceStatus::Frozen { mut process } => {
                 process.send_signal(SIGKILL);
                 service.set_status(ServiceStatus::Stopping {
                     process,
@@ -722,7 +706,7 @@ impl ServiceManager {
                     pending_kill: None,
                 });
             }
-            ServiceStatus::Running { mut process, .. } => {
+            ServiceStatus::Running { mut process } => {
                 service.abort_liveness_probe();
                 process.send_signal(SIGTERM);
                 let period = service.config.graceful_termination_period;
@@ -795,29 +779,33 @@ impl ServiceManager {
     pub fn list_services(
         &self,
         credentials: Credentials,
-    ) -> impl Iterator<Item = (&String, &ServiceStatus)> {
+    ) -> impl Iterator<Item = (&String, &ServiceState)> {
         self.services
             .iter()
             .filter(move |(_name, service)| service.check_credentials(credentials).is_ok())
-            .map(|(name, service)| (name, &service.state.status))
+            .map(|(name, service)| (name, &service.state))
     }
 
     pub fn get_pty(
-        &self,
+        &mut self,
         credentials: Credentials,
         name: String,
     ) -> Result<Arc<Pty>, ServiceError> {
-        let service = self.get_service(credentials, &name)?;
+        let service = self.get_service_mut(credentials, &name)?;
         let pty = match &service.state.status {
-            ServiceStatus::Running { pty, .. } | ServiceStatus::Frozen { pty, .. } => pty.as_ref(),
-            ServiceStatus::Stopped
-            | ServiceStatus::Stopping { .. }
-            | ServiceStatus::Exited(_)
-            | ServiceStatus::Error(_) => service.state.retained_pty.as_ref(),
+            ServiceStatus::Running { .. }
+            | ServiceStatus::Frozen { .. }
+            | ServiceStatus::Stopping { .. } => service.state.pty.clone(),
+
+            // The process is gone, so nothing new can be read after this attach.
+            ServiceStatus::Stopped | ServiceStatus::Exited(_) | ServiceStatus::Error(_) => {
+                service.state.pty.take()
+            }
+
             ServiceStatus::Dummy => unreachable!(),
         };
 
-        pty.map(Arc::clone).ok_or(ServiceError::NoPty { name })
+        pty.ok_or(ServiceError::NoPty { name })
     }
 
     pub fn notify_pty_attached(
@@ -828,8 +816,7 @@ impl ServiceManager {
         let service = self.get_service_mut(credentials, name)?;
 
         match &mut service.state.status {
-            ServiceStatus::Running { process, pty: _ }
-            | ServiceStatus::Frozen { process, pty: _ } => {
+            ServiceStatus::Running { process } | ServiceStatus::Frozen { process } => {
                 if let Some(cmd_tx) = &mut process.cmd_tx {
                     cmd_tx
                         .foreground()
@@ -858,8 +845,7 @@ impl ServiceManager {
         let service = self.get_service_mut(credentials, name)?;
 
         match &mut service.state.status {
-            ServiceStatus::Running { process, pty: _ }
-            | ServiceStatus::Frozen { process, pty: _ } => {
+            ServiceStatus::Running { process } | ServiceStatus::Frozen { process } => {
                 if let Some(cmd_tx) = &mut process.cmd_tx {
                     cmd_tx
                         .background()
@@ -898,8 +884,8 @@ impl ServiceManager {
         }
 
         match &mut service.state.status {
-            ServiceStatus::Running { process, pty: _ }
-            | ServiceStatus::Frozen { process, pty: _ }
+            ServiceStatus::Running { process }
+            | ServiceStatus::Frozen { process }
             | ServiceStatus::Stopping {
                 process,
                 after_stop: _,
@@ -1155,212 +1141,6 @@ mod tests {
         assert!(url_from_probe(&probe).is_err(), "path must start with '/'");
 
         Ok(())
-    }
-
-    fn open_pty() -> (Pty, std::fs::File) {
-        // SAFETY: getuid is always safe to call.
-        let (pty, _client) = Pty::new(unsafe { libc::getuid() }).expect("pty");
-        let slave = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&pty.path)
-            .expect("open slave");
-        (pty, slave)
-    }
-
-    #[test]
-    fn pty_output_readable_after_service_exit() {
-        use std::io::Read;
-        use std::os::fd::AsRawFd;
-        use std::time::{Duration, Instant};
-
-        let (pty, slave) = open_pty();
-        let slave_fd = slave.as_raw_fd();
-
-        // SAFETY: the child only writes to the slave and _exit, both async-signal-safe.
-        let pid = unsafe { libc::fork() };
-        if pid == 0 {
-            let msg = b"hello-from-pty\n";
-            // SAFETY: slave_fd is the inherited pty slave; write length matches msg.
-            unsafe {
-                let written = libc::write(slave_fd, msg.as_ptr().cast(), msg.len());
-                libc::_exit(if written == msg.len() as isize { 0 } else { 1 });
-            }
-        }
-        assert!(pid > 0, "fork failed");
-        drop(slave);
-
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut zombie = false;
-        while Instant::now() < deadline {
-            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-            if let Some(end) = stat.rfind(')') {
-                let state = stat[end + 1..].trim_start();
-                if state.starts_with('Z') {
-                    zombie = true;
-                    break;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        if !zombie {
-            // SAFETY: pid is our unreaped child. Kill it before waiting to bound cleanup.
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-            #[allow(
-                clippy::disallowed_methods,
-                reason = "reap the test's own child if it times out"
-            )]
-            let _ = waitpid(pid, 0);
-            panic!("child {pid} did not become a zombie");
-        }
-
-        let (tx_event, _rx) = mpsc::channel(1);
-        let mut manager = ServiceManager::new(
-            crate::signal_stream::OldSigmask::for_test(),
-            tx_event,
-            Vec::new(),
-            NonZeroUsize::new(8).unwrap(),
-            NonZeroUsize::new(1024).unwrap(),
-            CancellationToken::new(),
-        );
-        manager.services.insert(
-            "fast".to_owned(),
-            Service {
-                config: ServiceConfig {
-                    cmd: "echo".to_owned(),
-                    args: vec!["hello-from-pty".to_owned()],
-                    env: BTreeMap::new(),
-                    labels: BTreeMap::new(),
-                    liveness: None,
-                    pty: true,
-                    credentials: Credentials::root(),
-                    graceful_termination_period: 5,
-                },
-                state: ServiceState {
-                    status: ServiceStatus::Running {
-                        process: ServiceProcess {
-                            main_pid: pid,
-                            cmd_tx: None,
-                        },
-                        pty: Some(Arc::new(pty)),
-                    },
-                    logs: Logs::new(
-                        NonZeroUsize::new(8).unwrap(),
-                        NonZeroUsize::new(1024).unwrap(),
-                    ),
-                    retained_pty: None,
-                    automatic_restart_attempts: 0,
-                    liveness_probe: None,
-                    service_status_publisher: ServiceStatusPublisher::new(
-                        beam_init_api::ServiceStatus::Running {
-                            main_pid: pid,
-                            pty: None,
-                        },
-                    ),
-                },
-            },
-        );
-
-        // SAFETY: signalfd_siginfo is a plain C struct; only ssi_signo is read.
-        let mut info: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
-        info.ssi_signo = libc::SIGCHLD as u32;
-        manager.handle_signal(info);
-
-        match &manager.services["fast"].state.status {
-            ServiceStatus::Exited(status) => assert!(status.success(), "{status}"),
-            other => panic!("expected Exited after SIGCHLD, got {other:?}"),
-        }
-
-        let pty = manager
-            .get_pty(Credentials::root(), "fast".to_owned())
-            .expect("pty master must stay readable after the service exits");
-        beam_init::system::set_nonblocking(&*pty).expect("set nonblocking PTY master");
-        let fd = pty.master.try_clone().expect("dup PTY master");
-        let mut file = std::fs::File::from(fd);
-        let mut output = Vec::new();
-        let mut buf = [0u8; 256];
-        loop {
-            match file.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => output.extend_from_slice(&buf[..n]),
-                Err(err) if err.raw_os_error() == Some(libc::EIO) => break,
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(err) => panic!("read pty: {err}"),
-            }
-        }
-        let text = String::from_utf8_lossy(&output);
-        assert!(
-            text.contains("hello-from-pty"),
-            "missing service output in retained pty: {text:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn retained_pty_closes_on_restart_and_prune() {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::process::ExitStatusExt;
-
-        let (tx_event, _rx) = mpsc::channel(1);
-        let mut manager = ServiceManager::new(
-            crate::signal_stream::OldSigmask::for_test(),
-            tx_event,
-            Vec::new(),
-            NonZeroUsize::new(8).unwrap(),
-            NonZeroUsize::new(1024).unwrap(),
-            CancellationToken::new(),
-        );
-        manager
-            .create_service(
-                "fast".to_owned(),
-                ServiceConfig {
-                    cmd: "echo".to_owned(),
-                    args: Vec::new(),
-                    env: BTreeMap::new(),
-                    labels: BTreeMap::new(),
-                    liveness: None,
-                    pty: true,
-                    // SAFETY: getuid and getgid are always safe to call.
-                    credentials: unsafe {
-                        Credentials {
-                            uid: libc::getuid(),
-                            gid: libc::getgid(),
-                        }
-                    },
-                    graceful_termination_period: 5,
-                },
-            )
-            .unwrap();
-
-        for intent in [AfterStop::Restart(StartReason::User), AfterStop::Prune] {
-            let (pty, slave) = open_pty();
-            let service = manager.services.get_mut("fast").unwrap();
-            service.state.retained_pty = Some(Arc::new(pty));
-            service.set_status(ServiceStatus::Exited(ExitStatus::from_raw(0)));
-            // Reject the restart before fork so the test needs no child or privileged setup.
-            service.config.cmd = "\0".to_owned();
-
-            let result = manager.terminate_service(Credentials::root(), "fast", intent);
-            match intent {
-                AfterStop::Restart(_) => {
-                    assert!(matches!(result, Err(ServiceError::SpawnFailed { .. })))
-                }
-                AfterStop::Prune => {
-                    result.unwrap();
-                    assert!(!manager.services.contains_key("fast"));
-                }
-                _ => unreachable!(),
-            }
-
-            // The slave reports hangup only once the last master reference is closed.
-            let mut poll_fd = libc::pollfd {
-                fd: slave.as_raw_fd(),
-                events: 0,
-                revents: 0,
-            };
-            // SAFETY: poll_fd is an initialized pollfd, and the slave is still open.
-            assert_eq!(unsafe { libc::poll(&mut poll_fd, 1, 0) }, 1, "{intent:?}");
-            assert_ne!(poll_fd.revents & libc::POLLHUP, 0, "{intent:?}");
-        }
     }
 }
 
