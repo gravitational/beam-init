@@ -6,13 +6,15 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use libc::{TIOCGPTPEER, TIOCSCTTY, TIOCSPTLCK, uid_t};
+use tokio::sync::Mutex;
 
 use crate::system::cerr;
 
 #[derive(Debug)]
 pub struct Pty {
-    pub master: OwnedFd,
+    master: OwnedFd,
     pub path: PathBuf,
+    mutex: Mutex<()>,
 }
 
 #[derive(Debug)]
@@ -85,9 +87,14 @@ impl Pty {
             Pty {
                 master,
                 path: pts_name.to_owned(),
+                mutex: Mutex::new(()),
             },
             PtyClient { client },
         ))
+    }
+
+    pub fn try_lock(&self) -> Option<impl Sized + Send> {
+        self.mutex.try_lock().ok()
     }
 }
 
