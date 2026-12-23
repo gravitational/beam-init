@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::ffi::{OsString, c_int};
+use std::io;
+use std::mem;
 use std::num::NonZeroUsize;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -8,13 +10,12 @@ use std::pin::pin;
 use std::process::ExitStatus;
 use std::sync::Arc;
 use std::time::Duration;
-use std::{io, mem};
 
 use axum::response::{IntoResponse, Response};
 use futures_core::Stream;
 use libc::{SIGCHLD, SIGCONT, SIGINT, SIGKILL, SIGSTOP, SIGTERM, WNOHANG, pid_t, signalfd_siginfo};
 use reqwest::{StatusCode, redirect};
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio::task::AbortHandle;
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
@@ -25,11 +26,11 @@ use crate::services::service_status_publisher::{
     ServiceStatusPublisher, ServiceStatusSubscription,
 };
 use crate::signal_stream::OldSigmask;
-use crate::spawn::{MonitorCommandSender, spawn_service};
+use crate::spawn::{MonitorCommandSender, MonitorEventChannel, spawn_service};
 use crate::{DEBUG_LOGS, Event};
-use beam_init::BOOTSTRAP_NAME;
 use beam_init::system::pty::Pty;
 use beam_init::system::{kill_process_group, waitpid};
+use beam_init::{BOOTSTRAP_NAME, MonitorEvent};
 use beam_init_api::Probe;
 
 pub(crate) struct ServiceManager {
@@ -184,12 +185,12 @@ pub(crate) enum ServiceStatus {
 #[derive(Debug)]
 pub(crate) struct ServiceProcess {
     pub(crate) main_pid: pid_t,
-    cmd_tx: Option<MonitorCommandSender>,
+    cmd_and_event: Option<(MonitorCommandSender, MonitorEventChannel)>,
 }
 
 impl ServiceProcess {
     fn send_signal(&mut self, signal: c_int) {
-        if let Some(cmd_tx) = &mut self.cmd_tx {
+        if let Some((cmd_tx, _event_rx)) = &mut self.cmd_and_event {
             cmd_tx
                 .signal(signal)
                 .expect("failed to send command on monitor cmd pipe");
@@ -552,11 +553,11 @@ impl ServiceManager {
         }
 
         match spawn_service(old_sigmask, &service.config, log_writer, pty_client) {
-            Ok((child_pid, cmd_tx)) => {
+            Ok((child_pid, cmd_and_event)) => {
                 service.set_status(ServiceStatus::Running {
                     process: ServiceProcess {
                         main_pid: child_pid,
-                        cmd_tx,
+                        cmd_and_event,
                     },
                     pty: pty.map(Arc::new),
                 });
@@ -787,12 +788,23 @@ impl ServiceManager {
         &self,
         credentials: Credentials,
         name: String,
-    ) -> Result<Arc<Pty>, ServiceError> {
+    ) -> Result<(Arc<Pty>, UnboundedReceiver<MonitorEvent>), ServiceError> {
         let service = self.get_service(credentials, &name)?;
         match &service.state.status {
-            ServiceStatus::Running { pty, .. } | ServiceStatus::Frozen { pty, .. } => {
+            ServiceStatus::Running { process, pty, .. }
+            | ServiceStatus::Frozen { process, pty, .. } => {
                 if let Some(pty) = pty {
-                    Ok(Arc::clone(pty))
+                    let pty = Arc::clone(pty);
+                    match process
+                        .cmd_and_event
+                        .as_ref()
+                        .expect("event pipe should exist when pty exists")
+                        .1
+                        .new_receiver()
+                    {
+                        Some(event_rx) => Ok((pty, event_rx)),
+                        None => todo!(),
+                    }
                 } else {
                     Err(ServiceError::NoPty { name })
                 }
@@ -817,7 +829,7 @@ impl ServiceManager {
         match &mut service.state.status {
             ServiceStatus::Running { process, pty: _ }
             | ServiceStatus::Frozen { process, pty: _ } => {
-                if let Some(cmd_tx) = &mut process.cmd_tx {
+                if let Some((cmd_tx, _event_rx)) = &mut process.cmd_and_event {
                     cmd_tx
                         .foreground()
                         .expect("failed to send command on monitor cmd pipe");
@@ -828,74 +840,6 @@ impl ServiceManager {
             | ServiceStatus::Stopping { .. }
             | ServiceStatus::Exited(_)
             | ServiceStatus::Error(_) => {
-                // Nothing to do
-            }
-
-            ServiceStatus::Dummy => unreachable!(),
-        }
-
-        Ok(())
-    }
-
-    pub fn notify_pty_detached(
-        &mut self,
-        credentials: Credentials,
-        name: &str,
-    ) -> Result<(), ServiceError> {
-        let service = self.get_service_mut(credentials, name)?;
-
-        match &mut service.state.status {
-            ServiceStatus::Running { process, pty: _ }
-            | ServiceStatus::Frozen { process, pty: _ } => {
-                if let Some(cmd_tx) = &mut process.cmd_tx {
-                    cmd_tx
-                        .background()
-                        .expect("failed to send command on monitor cmd pipe");
-                }
-            }
-
-            ServiceStatus::Stopped
-            | ServiceStatus::Stopping { .. }
-            | ServiceStatus::Exited(_)
-            | ServiceStatus::Error(_) => {
-                // Nothing to do
-            }
-
-            ServiceStatus::Dummy => unreachable!(),
-        }
-
-        Ok(())
-    }
-
-    pub fn send_signal(
-        &mut self,
-        credentials: Credentials,
-        name: &str,
-        sig: c_int,
-    ) -> Result<(), ServiceError> {
-        let service = self.get_service_mut(credentials, name)?;
-
-        // Check that the signal is valid to avoid an expect on EINVAL
-        // Technically 32..=64 is also valid, but those are real-time signals,
-        // which are unlikely to be necessary to trigger for users.
-        if sig <= 0 || sig >= 32 {
-            return Err(ServiceError::InvalidRequest {
-                err: format!("Signal {sig} is not valid"),
-            });
-        }
-
-        match &mut service.state.status {
-            ServiceStatus::Running { process, pty: _ }
-            | ServiceStatus::Frozen { process, pty: _ }
-            | ServiceStatus::Stopping {
-                process,
-                after_stop: _,
-                pending_kill: _,
-            } => {
-                process.send_signal(sig);
-            }
-
-            ServiceStatus::Stopped | ServiceStatus::Exited(_) | ServiceStatus::Error(_) => {
                 // Nothing to do
             }
 

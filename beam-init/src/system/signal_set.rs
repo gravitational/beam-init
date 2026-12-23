@@ -4,11 +4,11 @@
 // this has been changed to add as_ptr, replace empty+add with new, use
 // pthread_sigmask instead of sigprocmask and to remove full and unblock.
 
-use super::cerr;
-
 use std::ffi::c_int;
 use std::io;
 use std::mem::MaybeUninit;
+
+use super::cerr;
 
 // A signal set that can be used to mask signals.
 #[repr(transparent)]

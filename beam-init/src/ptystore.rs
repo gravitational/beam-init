@@ -2,13 +2,13 @@ use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
 
-use tokio::io::{AsyncReadExt, Interest};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 use beam_init::system::unix_socket::socket_send_fd;
 use beam_init_api::PTY_SOCKET_PATH;
-use tokio::sync::{mpsc, oneshot};
-use tokio_util::sync::CancellationToken;
 
 use crate::Event;
 use crate::api_impl::Credentials;
@@ -85,12 +85,9 @@ async fn handle_connection(mut stream: UnixStream, tx_event: mpsc::Sender<Event>
         .await
         .expect("main task crashed");
 
-    let pty = match res_rx.await {
-        Ok(pty) => pty,
-        Err(_) => {
-            // An error happened, already reported by the main task
-            return;
-        }
+    let Ok((pty, mut event_pipe)) = res_rx.await else {
+        // An error happened, already reported by the main task
+        return;
     };
 
     let res = stream
@@ -100,5 +97,12 @@ async fn handle_connection(mut stream: UnixStream, tx_event: mpsc::Sender<Event>
         .await;
     if let Err(err) = res {
         eprintln!("Failed to send fd to client: {err}");
+        return;
+    }
+
+    while let Some(event) = event_pipe.recv().await {
+        if let Err(err) = stream.write_all(&[event.ser()]).await {
+            eprintln!("Failed to send events to client: {err}");
+        }
     }
 }
