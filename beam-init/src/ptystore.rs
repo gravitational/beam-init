@@ -85,12 +85,9 @@ async fn handle_connection(mut stream: UnixStream, tx_event: mpsc::Sender<Event>
         .await
         .expect("main task crashed");
 
-    let pty = match res_rx.await {
-        Ok(pty) => pty,
-        Err(_) => {
-            // An error happened, already reported by the main task
-            return;
-        }
+    let Ok(pty) = res_rx.await else {
+        // An error happened, already reported by the main task
+        return;
     };
 
     let res = stream

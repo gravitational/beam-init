@@ -61,7 +61,7 @@ pub(super) fn manage(name: &str, pty: OwnedFd) -> io::Result<()> {
             Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err),
-        };
+        }
         for event in &events {
             let res = match event.token() {
                 CAN_READ_FROM_PTY => std::io::copy(&mut app, &mut tty),
