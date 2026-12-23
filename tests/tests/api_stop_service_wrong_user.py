@@ -9,11 +9,12 @@ UID_A, GID_A = 1001, 1002
 UID_B, GID_B = 1003, 1004
 
 
-def process_exists(process_name):
-    for proc in psutil.process_iter(["pid", "name", "status"]):
+def process_exists_non_zombie(process_name):
+    psutil.process_iter.cache_clear()
+    for proc in psutil.process_iter(['pid', 'name', 'status']):
         info = proc.info
-        print(f"{info['pid']:<2} {info['name']:<10} {info['status']}")
-        if info["name"] == process_name:
+        print(f"{info["pid"]:<2} {info["name"]:<10} {info["status"]}")
+        if info["name"] == process_name and info["status"] != "zombie":
             return True
 
     return False
@@ -35,7 +36,7 @@ result = beamctl(["start", "--name", "sleep", "--", "sleep", "30"], uid=UID_A, g
 assert result.returncode == 0, result.stderr
 
 time.sleep(0.1)
-assert process_exists("sleep"), "Sleep not started"
+assert process_exists_non_zombie("sleep"), "Sleep not started"
 
 # User B cannot see user A's service in the list.
 result = beamctl(["--json", "list"], uid=UID_B, gid=GID_B)
@@ -47,14 +48,14 @@ result = beamctl(["stop", "sleep"], uid=UID_B, gid=GID_B)
 assert result.returncode != 0, "user B was allowed to stop user A's service"
 assert "Service owned by a different user" in result.stderr, result.stderr
 
-assert process_exists("sleep"), "Sleep was stopped by invalid user"
+assert process_exists_non_zombie("sleep"), "Sleep was stopped by invalid user"
 
 # User A can stop the service.
 result = beamctl(["stop", "sleep"], uid=UID_A, gid=GID_A)
 assert result.returncode == 0, result.stderr
 
 deadline = time.monotonic() + 2.0
-while process_exists("sleep"):
+while process_exists_non_zombie("sleep"):
     if time.monotonic() >= deadline:
         raise AssertionError("Sleep still up after 2 seconds")
     time.sleep(0.1)
