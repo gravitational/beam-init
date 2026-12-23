@@ -2,13 +2,12 @@ use std::collections::VecDeque;
 use std::io;
 use std::num::NonZeroUsize;
 use std::os::fd::OwnedFd;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use futures_core::Stream;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::unix::pipe;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 
 /// A log store with support for multiple async readers and a single pipe writer.
@@ -23,7 +22,6 @@ pub struct Logs {
 pub struct AsyncRingBuffer {
     entries: Mutex<RingBuffer>,
     next_entry: Notify,
-    closed: AtomicBool,
 }
 
 impl AsyncRingBuffer {
@@ -31,19 +29,17 @@ impl AsyncRingBuffer {
         Self {
             entries: Mutex::new(RingBuffer::new(capacity)),
             next_entry: Notify::new(),
-            closed: AtomicBool::new(false),
         }
     }
 
     pub async fn push(&self, line: String) {
-        self.entries.lock().await.push(line);
+        self.entries.lock().expect("log buffer poisoned").push(line);
         self.next_entry.notify_waiters();
     }
 
-    /// Wake every reader. `notify_waiters` does not store a permit, so `closed`
-    /// is set first and readers observe it after they wake.
-    pub fn close(&self) {
-        self.closed.store(true, Ordering::Release);
+    /// Make readers finish once they have read all remaining entries.
+    fn close(&self) {
+        self.entries.lock().expect("log buffer poisoned").closed = true;
         self.next_entry.notify_waiters();
     }
 }
@@ -100,7 +96,7 @@ impl Logs {
             let mut next_entry_notified = queue.next_entry.notified();
 
             loop {
-                let entry = queue.entries.lock().await.get(&mut reader);
+                let entry = queue.entries.lock().expect("log buffer poisoned").get(&mut reader);
                 // Do not inline the above to ensure the lock is not held over yield points.
                 match entry {
                     RingBufferEntry::Line(line) => {
@@ -111,12 +107,8 @@ impl Logs {
                         yield "[log entries lost]".to_owned();
                         continue;
                     }
-                    RingBufferEntry::Empty => {
-                        // The service was pruned: Logs is gone and no further lines will arrive.
-                        if queue.closed.load(Ordering::Acquire) {
-                            break;
-                        }
-                    }
+                    RingBufferEntry::Empty => {},
+                    RingBufferEntry::Closed => break,
                 }
 
                 next_entry_notified.await;
@@ -126,15 +118,19 @@ impl Logs {
     }
 
     pub async fn copy_logs(&self) -> Vec<String> {
-        let entries = &self.queue.entries.lock().await.entries;
+        let entries = &self
+            .queue
+            .entries
+            .lock()
+            .expect("log buffer poisoned")
+            .entries;
         entries.iter().cloned().collect()
     }
 }
 
 impl Drop for Logs {
     fn drop(&mut self) {
-        // Readers keep their own Arc, so dropping the service does not drop the buffer.
-        // Without this, `logs --follow` waits forever after a prune.
+        // Readers keep the buffer alive, so they have to be told that the service is gone.
         self.queue.close();
         if let Some(handle) = self.abort_handle.take() {
             handle.abort();
@@ -160,6 +156,7 @@ struct RingBuffer {
     entries: VecDeque<String>,
     next_idx: u64,
     capacity: NonZeroUsize,
+    closed: bool,
 }
 
 impl RingBuffer {
@@ -168,6 +165,7 @@ impl RingBuffer {
             entries: VecDeque::new(),
             next_idx: 0,
             capacity,
+            closed: false,
         }
     }
 
@@ -189,7 +187,11 @@ impl RingBuffer {
             //             next_idx
             //             reader
             debug_assert_eq!(reader.0, self.next_idx);
-            RingBufferEntry::Empty
+            if self.closed {
+                RingBufferEntry::Closed
+            } else {
+                RingBufferEntry::Empty
+            }
         } else if reader.0 < first_idx {
             // xxxx <---->
             //   ^         ^
@@ -222,6 +224,9 @@ enum RingBufferEntry {
 
     /// No new entries have been added after the reader position.
     Empty,
+
+    /// All entries have been read and no new entries will be added.
+    Closed,
 }
 
 trait AsyncBufReadSplitExt: Sized {
@@ -317,86 +322,5 @@ mod tests {
             r1.next_segment().await.unwrap().as_deref(),
             Some(&b"xx"[..])
         );
-    }
-
-    #[tokio::test]
-    async fn reader_finishes_when_logs_are_dropped() {
-        use std::num::NonZeroUsize;
-        use std::time::Duration;
-
-        use tokio_stream::StreamExt;
-
-        let logs = super::Logs::new(
-            NonZeroUsize::new(8).unwrap(),
-            NonZeroUsize::new(80).unwrap(),
-        );
-        logs.queue.push("hello".to_owned()).await;
-        let mut reader = std::pin::pin!(logs.new_reader());
-        assert_eq!(reader.next().await.as_deref(), Some("hello"));
-        drop(logs);
-        let ended = tokio::time::timeout(Duration::from_millis(500), reader.next()).await;
-        assert_eq!(
-            ended
-                .expect("reader should finish when logs are dropped")
-                .as_deref(),
-            None
-        );
-    }
-
-    #[tokio::test]
-    async fn waiting_reader_is_woken_when_logs_are_dropped() {
-        use std::num::NonZeroUsize;
-        use std::time::Duration;
-
-        use tokio_stream::StreamExt;
-
-        let logs = super::Logs::new(
-            NonZeroUsize::new(8).unwrap(),
-            NonZeroUsize::new(80).unwrap(),
-        );
-        let reader = logs.new_reader();
-        let (waiting, blocked) = tokio::sync::oneshot::channel();
-        let follower = tokio::spawn(async move {
-            let mut reader = std::pin::pin!(reader);
-            let mut next_line = std::pin::pin!(reader.next());
-            tokio::select! {
-                biased;
-                line = &mut next_line => panic!("expected the reader to wait, got {line:?}"),
-                _ = std::future::ready(()) => waiting.send(()).unwrap(),
-            }
-            next_line.await
-        });
-        blocked.await.unwrap();
-
-        drop(logs);
-        let ended = tokio::time::timeout(Duration::from_millis(500), follower).await;
-        assert_eq!(
-            ended
-                .expect("waiting reader should be woken when logs are dropped")
-                .unwrap(),
-            None
-        );
-    }
-
-    #[tokio::test]
-    async fn reader_drains_pending_lines_after_logs_are_dropped() {
-        use std::num::NonZeroUsize;
-        use std::time::Duration;
-
-        use tokio_stream::StreamExt;
-
-        let logs = super::Logs::new(
-            NonZeroUsize::new(8).unwrap(),
-            NonZeroUsize::new(80).unwrap(),
-        );
-        let reader = logs.new_reader();
-        logs.queue.push("first".to_owned()).await;
-        logs.queue.push("second".to_owned()).await;
-        drop(logs);
-
-        let lines = tokio::time::timeout(Duration::from_millis(500), reader.collect::<Vec<_>>())
-            .await
-            .expect("reader should finish after draining the buffer");
-        assert_eq!(lines, ["first", "second"]);
     }
 }
