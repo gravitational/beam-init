@@ -83,6 +83,8 @@ impl Image {
     }
 
     pub fn run_with_options(&self, script: &str, options: RunOptions) -> Container {
+        let common_path = PathBuf::from(MANIFEST_DIR).join("tests").join("common.py");
+        let common_path = common_path.to_str().unwrap();
         let script_path = PathBuf::from(MANIFEST_DIR).join("tests").join(script);
         let script_path = script_path.to_str().unwrap();
 
@@ -92,6 +94,8 @@ impl Image {
         if let Some(size) = options.memory {
             cmd.arg(format!("--memory={size}"));
         }
+        cmd.arg("-v")
+            .arg(format!("{common_path}:/mnt/common.py:ro"));
         cmd.arg("-v")
             .arg(format!("{script_path}:/mnt/script.py:ro"));
         for (src, dst) in options.mounts {
