@@ -493,24 +493,26 @@ impl From<&crate::services::Service> for beam_init_api::Service {
         Self {
             cmd: value.config.cmd.clone(),
             args: value.config.args.clone(),
-            status: (&value.state.status).into(),
+            status: (&value.state).into(),
             automatic_restart_attempts: value.state.automatic_restart_attempts,
             labels: value.config.labels.clone(),
         }
     }
 }
 
-impl From<&crate::services::ServiceStatus> for beam_init_api::ServiceStatus {
-    fn from(value: &crate::services::ServiceStatus) -> Self {
-        match value {
+impl From<&crate::services::ServiceState> for beam_init_api::ServiceStatus {
+    fn from(value: &crate::services::ServiceState) -> Self {
+        let pty = || value.pty.as_ref().map(|pty| pty.path.clone());
+
+        match &value.status {
             crate::services::ServiceStatus::Stopped => ServiceStatus::Stopped,
-            crate::services::ServiceStatus::Running { process, pty } => ServiceStatus::Running {
+            crate::services::ServiceStatus::Running { process } => ServiceStatus::Running {
                 main_pid: process.main_pid,
-                pty: pty.as_ref().map(|pty| pty.path.clone()),
+                pty: pty(),
             },
-            crate::services::ServiceStatus::Frozen { process, pty } => ServiceStatus::Frozen {
+            crate::services::ServiceStatus::Frozen { process } => ServiceStatus::Frozen {
                 main_pid: process.main_pid,
-                pty: pty.as_ref().map(|pty| pty.path.clone()),
+                pty: pty(),
             },
             crate::services::ServiceStatus::Stopping {
                 process,

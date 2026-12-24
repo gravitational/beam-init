@@ -180,6 +180,13 @@ fn pty_owner() {
 }
 
 #[test]
+fn pty_output_after_exit() {
+    Image::build("test.Dockerfile")
+        .run("pty_output_after_exit.py")
+        .wait();
+}
+
+#[test]
 fn bootstrap_protected() {
     assert!(
         str::from_utf8(

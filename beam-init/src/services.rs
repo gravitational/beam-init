@@ -75,10 +75,10 @@ impl Service {
         self.state.liveness_probe = Some(handle.abort_handle());
     }
     fn set_status(&mut self, status: ServiceStatus) {
+        self.state.status = status;
         self.state
             .service_status_publisher
-            .publish(beam_init_api::ServiceStatus::from(&status));
-        self.state.status = status;
+            .publish(beam_init_api::ServiceStatus::from(&self.state));
     }
 }
 
@@ -140,6 +140,11 @@ impl ServiceConfig {
 #[derive(Debug)]
 pub(crate) struct ServiceState {
     pub(crate) status: ServiceStatus,
+    /// The PTY of the last started process.
+    ///
+    /// This outlives the process so that output written right before it exited
+    /// can still be read by the next attach.
+    pub(crate) pty: Option<Arc<Pty>>,
     pub(crate) logs: Logs,
     pub(crate) automatic_restart_attempts: u32,
     pub(crate) liveness_probe: Option<AbortHandle>,
@@ -152,16 +157,10 @@ pub(crate) enum ServiceStatus {
     Stopped,
 
     /// The service is currently running.
-    Running {
-        process: ServiceProcess,
-        pty: Option<Arc<Pty>>,
-    },
+    Running { process: ServiceProcess },
 
     /// The service is frozen (using SIGSTOP) but can be thawed (SIGCONT).
-    Frozen {
-        process: ServiceProcess,
-        pty: Option<Arc<Pty>>,
-    },
+    Frozen { process: ServiceProcess },
 
     /// The service has been requested to terminate and is in the process of shutting down.
     /// The service will restart if the field after_stop is set to restart.
@@ -341,8 +340,8 @@ impl ServiceManager {
 
                 for (name, service) in self.services.iter_mut() {
                     match service.state.status {
-                        ServiceStatus::Running { ref process, .. }
-                        | ServiceStatus::Frozen { ref process, .. } => {
+                        ServiceStatus::Running { ref process }
+                        | ServiceStatus::Frozen { ref process } => {
                             if process.main_pid == pid {
                                 service.set_status(ServiceStatus::Exited(status));
                                 service.abort_liveness_probe();
@@ -444,6 +443,7 @@ impl ServiceManager {
                     config,
                     state: ServiceState {
                         status: ServiceStatus::Stopped,
+                        pty: None,
                         logs,
                         automatic_restart_attempts: 0,
                         liveness_probe: None,
@@ -515,6 +515,9 @@ impl ServiceManager {
             })?;
         service.check_credentials(credentials)?;
 
+        // Any unread output belongs to the previous process.
+        service.state.pty = None;
+
         eprintln!("Starting service {name}");
 
         service.state.automatic_restart_attempts = match reason {
@@ -553,12 +556,12 @@ impl ServiceManager {
 
         match spawn_service(old_sigmask, &service.config, log_writer, pty_client) {
             Ok((child_pid, cmd_tx)) => {
+                service.state.pty = pty.map(Arc::new);
                 service.set_status(ServiceStatus::Running {
                     process: ServiceProcess {
                         main_pid: child_pid,
                         cmd_tx,
                     },
-                    pty: pty.map(Arc::new),
                 });
                 service.spawn_liveness_probe(name.to_owned(), tx_event);
                 Ok(())
@@ -597,10 +600,10 @@ impl ServiceManager {
                 // This process is already frozen.
                 service.set_status(status);
             }
-            ServiceStatus::Running { mut process, pty } => {
+            ServiceStatus::Running { mut process } => {
                 service.abort_liveness_probe();
                 process.send_signal(SIGSTOP);
-                service.set_status(ServiceStatus::Frozen { process, pty });
+                service.set_status(ServiceStatus::Frozen { process });
             }
             ServiceStatus::Dummy => unreachable!(),
         }
@@ -628,9 +631,9 @@ impl ServiceManager {
                 // This process is already running.
                 service.set_status(status);
             }
-            ServiceStatus::Frozen { mut process, pty } => {
+            ServiceStatus::Frozen { mut process } => {
                 process.send_signal(SIGCONT);
-                service.set_status(ServiceStatus::Running { process, pty });
+                service.set_status(ServiceStatus::Running { process });
                 // Resume probing now that the process is running again.
                 service.spawn_liveness_probe(name.to_owned(), tx_event)
             }
@@ -695,7 +698,7 @@ impl ServiceManager {
                     after_stop: after_stop.merge(requested_after_stop),
                 });
             }
-            ServiceStatus::Frozen { mut process, .. } => {
+            ServiceStatus::Frozen { mut process } => {
                 process.send_signal(SIGKILL);
                 service.set_status(ServiceStatus::Stopping {
                     process,
@@ -703,7 +706,7 @@ impl ServiceManager {
                     pending_kill: None,
                 });
             }
-            ServiceStatus::Running { mut process, .. } => {
+            ServiceStatus::Running { mut process } => {
                 service.abort_liveness_probe();
                 process.send_signal(SIGTERM);
                 let period = service.config.graceful_termination_period;
@@ -776,35 +779,33 @@ impl ServiceManager {
     pub fn list_services(
         &self,
         credentials: Credentials,
-    ) -> impl Iterator<Item = (&String, &ServiceStatus)> {
+    ) -> impl Iterator<Item = (&String, &ServiceState)> {
         self.services
             .iter()
             .filter(move |(_name, service)| service.check_credentials(credentials).is_ok())
-            .map(|(name, service)| (name, &service.state.status))
+            .map(|(name, service)| (name, &service.state))
     }
 
     pub fn get_pty(
-        &self,
+        &mut self,
         credentials: Credentials,
         name: String,
     ) -> Result<Arc<Pty>, ServiceError> {
-        let service = self.get_service(credentials, &name)?;
-        match &service.state.status {
-            ServiceStatus::Running { pty, .. } | ServiceStatus::Frozen { pty, .. } => {
-                if let Some(pty) = pty {
-                    Ok(Arc::clone(pty))
-                } else {
-                    Err(ServiceError::NoPty { name })
-                }
+        let service = self.get_service_mut(credentials, &name)?;
+        let pty = match &service.state.status {
+            ServiceStatus::Running { .. }
+            | ServiceStatus::Frozen { .. }
+            | ServiceStatus::Stopping { .. } => service.state.pty.clone(),
+
+            // The process is gone, so nothing new can be read after this attach.
+            ServiceStatus::Stopped | ServiceStatus::Exited(_) | ServiceStatus::Error(_) => {
+                service.state.pty.take()
             }
 
-            ServiceStatus::Stopped
-            | ServiceStatus::Stopping { .. }
-            | ServiceStatus::Exited(_)
-            | ServiceStatus::Error(_) => Err(ServiceError::NoPty { name }),
-
             ServiceStatus::Dummy => unreachable!(),
-        }
+        };
+
+        pty.ok_or(ServiceError::NoPty { name })
     }
 
     pub fn notify_pty_attached(
@@ -815,8 +816,7 @@ impl ServiceManager {
         let service = self.get_service_mut(credentials, name)?;
 
         match &mut service.state.status {
-            ServiceStatus::Running { process, pty: _ }
-            | ServiceStatus::Frozen { process, pty: _ } => {
+            ServiceStatus::Running { process } | ServiceStatus::Frozen { process } => {
                 if let Some(cmd_tx) = &mut process.cmd_tx {
                     cmd_tx
                         .foreground()
@@ -845,8 +845,7 @@ impl ServiceManager {
         let service = self.get_service_mut(credentials, name)?;
 
         match &mut service.state.status {
-            ServiceStatus::Running { process, pty: _ }
-            | ServiceStatus::Frozen { process, pty: _ } => {
+            ServiceStatus::Running { process } | ServiceStatus::Frozen { process } => {
                 if let Some(cmd_tx) = &mut process.cmd_tx {
                     cmd_tx
                         .background()
@@ -885,8 +884,8 @@ impl ServiceManager {
         }
 
         match &mut service.state.status {
-            ServiceStatus::Running { process, pty: _ }
-            | ServiceStatus::Frozen { process, pty: _ }
+            ServiceStatus::Running { process }
+            | ServiceStatus::Frozen { process }
             | ServiceStatus::Stopping {
                 process,
                 after_stop: _,
