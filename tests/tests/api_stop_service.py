@@ -1,17 +1,9 @@
 import json
 import os
-import psutil
 import subprocess
 import time
 
-def process_exists_non_zombie(process_name):
-    for proc in psutil.process_iter(['pid', 'name', 'status']):
-        info = proc.info
-        print(f"{info["pid"]:<2} {info["name"]:<10} {info["status"]}")
-        if info["name"] == process_name and info["status"] != "zombie":
-            return True
-
-    return False
+from common import process_exists_non_zombie
 
 subprocess.check_call(["beamctl", "start", "--name", "sleep", "--", "sleep", "10"])
 

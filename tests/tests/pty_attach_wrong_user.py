@@ -2,22 +2,11 @@ import json
 import subprocess
 import time
 
-import psutil
+from common import process_exists_non_zombie
 
 # Two distinct non-root users.
 UID_A, GID_A = 1001, 1002
 UID_B, GID_B = 1003, 1004
-
-
-def process_exists_non_zombie(process_name):
-    psutil.process_iter.cache_clear()
-    for proc in psutil.process_iter(['pid', 'name', 'status']):
-        info = proc.info
-        print(f"{info["pid"]:<2} {info["name"]:<10} {info["status"]}")
-        if info["name"] == process_name and info["status"] != "zombie":
-            return True
-
-    return False
 
 
 def beamctl(args, *, uid, gid):
